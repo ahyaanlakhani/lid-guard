@@ -635,17 +635,33 @@ class MainForm : Form
         wallBtn = new RButton { Chevron = true, Text = "Built-in", Size = new Size(Ui.S(170), Ui.S(34)) };
         wallSub = Row(personal, 3, "Wallpaper", "", wallBtn);
         var wallMenu = MenuRenderer.NewMenu();
-        wallMenu.Items.Add("Choose a video...", null, (a, e) => ChooseVideo());
+        // saved videos (each keeps its own trim, speed and loop), rebuilt each time the menu opens
+        var videos = new ToolStripMenuItem("Videos");
+        wallMenu.Items.Add(videos);
         var builtIn = new ToolStripMenuItem("Built-in");
         foreach (var name in Wallpaper.Styles)
         {
             string style = name;
-            var item = new ToolStripMenuItem(style, null, (a, e) => { Config.Wallpaper = "builtin"; Config.WallStyle = style; Config.Video = ""; Config.VideoStart = Config.VideoEnd = 0; Config.VideoSections = ""; Config.Save(); UpdateWallpaper(); });
+            var item = new ToolStripMenuItem(style, null, (a, e) =>
+            {
+                VideoLibrary.Remember();   // keep the current video's settings for when it is picked again
+                Config.Wallpaper = "builtin"; Config.WallStyle = style; Config.Video = ""; Config.VideoStart = Config.VideoEnd = 0; Config.VideoSections = ""; Config.Save(); UpdateWallpaper();
+            });
             builtIn.DropDownItems.Add(item);
         }
         wallMenu.Items.Add(builtIn);
         wallMenu.Opening += (a, e) =>
         {
+            videos.DropDownItems.Clear();
+            foreach (var entry in VideoLibrary.All())
+            {
+                var picked = entry;
+                var item = new ToolStripMenuItem(entry.Name, null, (s, ev) => { VideoLibrary.Use(picked); UpdateWallpaper(); });
+                item.Checked = Config.WallpaperMode == "video" && string.Equals(Config.Video, entry.Path, StringComparison.OrdinalIgnoreCase);
+                videos.DropDownItems.Add(item);
+            }
+            if (videos.DropDownItems.Count > 0) videos.DropDownItems.Add(new ToolStripSeparator());
+            videos.DropDownItems.Add("Add a video...", null, (s, ev) => ChooseVideo());
             foreach (ToolStripMenuItem item in builtIn.DropDownItems)
                 item.Checked = Config.WallpaperMode == "builtin" && item.Text == Config.WallStyle;
         };
@@ -740,23 +756,24 @@ class MainForm : Form
         else status.Set(Config.Hotkey + " is taken by another app", "danger");
     }
 
-    // copy the chosen clip next to the settings so it keeps working if the original moves
+    // copy the chosen clip into the settings folder under its own name, so it keeps working if the original
+    // moves and never replaces another saved video; it then joins the Videos list and becomes the wallpaper
     void ChooseVideo()
     {
-        using (var d = new OpenFileDialog { Title = "Choose a wallpaper video", Filter = "Videos (*.mp4;*.mov;*.wmv;*.m4v)|*.mp4;*.mov;*.wmv;*.m4v|All files|*.*" })
+        using (var d = new OpenFileDialog { Title = "Add a wallpaper video", Filter = "Videos (*.mp4;*.mov;*.wmv;*.m4v)|*.mp4;*.mov;*.wmv;*.m4v|All files|*.*" })
         {
             if (d.ShowDialog(this) != DialogResult.OK) return;
             try
             {
-                string dest = System.IO.Path.Combine(Config.Dir, "wallpaper" + System.IO.Path.GetExtension(d.FileName).ToLowerInvariant());
-                System.IO.Directory.CreateDirectory(Config.Dir);
-                System.IO.File.Copy(d.FileName, dest, true);
-                Config.Video = dest;
-                Config.VideoStart = Config.VideoEnd = 0;     // a new clip loops in full
-                Config.VideoSections = "";
-                Config.Wallpaper = "video";
-                Config.Save();
-                Loop.EnsureAsync();
+                string name = System.IO.Path.GetFileNameWithoutExtension(d.FileName);
+                string folder = System.IO.Path.Combine(Config.Dir, "videos");
+                System.IO.Directory.CreateDirectory(folder);
+                string safe = string.Join("_", name.Split(System.IO.Path.GetInvalidFileNameChars()));
+                string dest = System.IO.Path.Combine(folder, safe + System.IO.Path.GetExtension(d.FileName).ToLowerInvariant());
+                for (int n = 2; System.IO.File.Exists(dest); n++)
+                    dest = System.IO.Path.Combine(folder, safe + " " + n + System.IO.Path.GetExtension(d.FileName).ToLowerInvariant());
+                System.IO.File.Copy(d.FileName, dest);
+                VideoLibrary.Add(name, dest);
             }
             catch (Exception ex) { MessageBox.Show("Couldn't use that video: " + ex.Message, "LidGuard"); }
         }
@@ -766,9 +783,9 @@ class MainForm : Form
     void UpdateWallpaper()
     {
         bool hasVideo = Config.WallpaperMode == "video" && Config.Video.Length > 0 && System.IO.File.Exists(Config.Video);
-        wallBtn.Text = hasVideo ? "Video" : Config.WallStyle;
+        wallBtn.Text = hasVideo ? VideoLibrary.CurrentName() : Config.WallStyle;
         wallSub.Text = !hasVideo ? "Built-in, follows the light or dark theme"
-            : VideoWallpaper.ParseSections(Config.VideoSections).Count > 1 ? "Seamless loop of your road shots" + (Config.VideoSpeed != 1 ? ", " + Config.VideoSpeed.ToString("0.##") + "x speed" : "")
+            : VideoWallpaper.ParseSections(Config.VideoSections).Count > 1 ? "Seamless loop of the chosen shots" + (Config.VideoSpeed != 1 ? ", " + Config.VideoSpeed.ToString("0.##") + "x speed" : "")
             : Config.VideoEnd > Config.VideoStart ? "Loops " + Config.VideoStart.ToString("0.#") + "s to " + Config.VideoEnd.ToString("0.#") + "s, pauses with the lid shut"
             : "Loops, pauses with the lid shut";
         wallSub.Invalidate();

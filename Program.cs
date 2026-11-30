@@ -158,6 +158,7 @@ static class Config
     // lock screen personalisation
     public static string Name = "", Note = "Back soon", City = "", Video = "", VideoSections = "", Wallpaper = "", VideoLoop = "", VideoLoopKey = "";   // VideoLoop: the baked seamless clip   // Wallpaper: "builtin" or "video"
     public static string WallStyle = "Classic";   // which built-in wallpaper: see Wallpaper.Styles
+    public static string VideoLib = "";           // saved wallpaper videos: see VideoLibrary
     // "privacy": work sessions lock Windows (for privacy). "casual": work sessions only keep the PC awake.
     public static string Mode = "privacy";
     public static bool CasualMode { get { return Mode == "casual"; } }
@@ -179,7 +180,7 @@ static class Config
                 if (k == "salt") salt = v; else if (k == "hash") hash = v; else if (k == "dark") Dark = v == "1";
                 else if (k == "ksalt") keySalt = v; else if (k == "khash") keyHash = v;
                 else if (k == "hotkey") Hotkey = v;
-                else if (k == "name") Name = v; else if (k == "note") Note = v; else if (k == "city") City = v; else if (k == "video") Video = v; else if (k == "videosections") VideoSections = v; else if (k == "wallpaper") Wallpaper = v == "journey" ? "builtin" : v; else if (k == "wallstyle") WallStyle = v; else if (k == "mode") Mode = v == "casual" ? "casual" : "privacy"; else if (k == "videoloop") VideoLoop = v; else if (k == "videoloopkey") VideoLoopKey = v;
+                else if (k == "name") Name = v; else if (k == "note") Note = v; else if (k == "city") City = v; else if (k == "video") Video = v; else if (k == "videosections") VideoSections = v; else if (k == "wallpaper") Wallpaper = v == "journey" ? "builtin" : v; else if (k == "wallstyle") WallStyle = v; else if (k == "mode") Mode = v == "casual" ? "casual" : "privacy"; else if (k == "videoloop") VideoLoop = v; else if (k == "videoloopkey") VideoLoopKey = v; else if (k == "videos") VideoLib = v;
                 else if (k == "lat") double.TryParse(v, System.Globalization.NumberStyles.Float, inv, out Lat);
                 else if (k == "lon") double.TryParse(v, System.Globalization.NumberStyles.Float, inv, out Lon);
                 else if (k == "videostart") double.TryParse(v, System.Globalization.NumberStyles.Float, inv, out VideoStart);
@@ -199,7 +200,7 @@ static class Config
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         Directory.CreateDirectory(Dir);
         File.WriteAllLines(FilePath, new[] { "salt=" + salt, "hash=" + hash, "dark=" + (Dark ? "1" : "0"), "ksalt=" + keySalt, "khash=" + keyHash, "hotkey=" + Hotkey,
-            "name=" + Name, "note=" + Note, "city=" + City, "lat=" + Lat.ToString(inv), "lon=" + Lon.ToString(inv), "video=" + Video, "videostart=" + VideoStart.ToString(inv), "videoend=" + VideoEnd.ToString(inv), "videosections=" + VideoSections, "videospeed=" + VideoSpeed.ToString(inv), "wallpaper=" + Wallpaper, "wallstyle=" + WallStyle, "mode=" + Mode, "videoloop=" + VideoLoop, "videoloopkey=" + VideoLoopKey });
+            "name=" + Name, "note=" + Note, "city=" + City, "lat=" + Lat.ToString(inv), "lon=" + Lon.ToString(inv), "video=" + Video, "videostart=" + VideoStart.ToString(inv), "videoend=" + VideoEnd.ToString(inv), "videosections=" + VideoSections, "videospeed=" + VideoSpeed.ToString(inv), "wallpaper=" + Wallpaper, "wallstyle=" + WallStyle, "mode=" + Mode, "videoloop=" + VideoLoop, "videoloopkey=" + VideoLoopKey, "videos=" + VideoLib });
     }
 
     static byte[] Derive(string input, byte[] s)
@@ -266,17 +267,140 @@ static class Loop
         {
             try
             {
-                string dest = Path.Combine(Config.Dir, "wallpaper-loop.mp4"), temp = dest + ".building.mp4";
+                // each video has its own loop file, so switching between saved videos never rebuilds one
+                string dest = Path.Combine(Config.Dir, Path.GetFileNameWithoutExtension(video) + "-loop.mp4"), temp = dest + ".building.mp4";
                 LoopBuilder.Build(video, parts, speed, temp);
                 if (File.Exists(dest)) File.Delete(dest);
                 File.Move(temp, dest);
-                lock (typeof(Config)) { Config.VideoLoop = dest; Config.VideoLoopKey = key; Config.Save(); }
+                lock (typeof(Config)) VideoLibrary.SetLoop(video, dest, key);
             }
             catch { }
             finally { building = 0; }
         }) { IsBackground = true, Name = "LidGuard loop builder", Priority = ThreadPriority.BelowNormal };
         thread.SetApartmentState(ApartmentState.MTA);
         thread.Start();
+    }
+}
+
+// Saved wallpaper videos. Each keeps its own file, trim (sections), speed and baked loop, so switching
+// between them never loses a video's settings. Stored in the config as one line; the separators are
+// control characters because sections use ';' and loop keys use '|'.
+static class VideoLibrary
+{
+    internal sealed class Entry
+    {
+        public string Name = "", Path = "", Sections = "", LoopPath = "", LoopKey = "";
+        public double Speed = 1;
+    }
+
+    const char RecordSep = '\u001e', FieldSep = '\u001f';
+    static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
+
+    static List<Entry> Parse()
+    {
+        var list = new List<Entry>();
+        foreach (var rec in Config.VideoLib.Split(RecordSep))
+        {
+            var f = rec.Split(FieldSep);
+            if (f.Length < 6 || f[1].Length == 0) continue;
+            double speed;
+            if (!double.TryParse(f[3], System.Globalization.NumberStyles.Float, Inv, out speed)) speed = 1;
+            list.Add(new Entry { Name = f[0], Path = f[1], Sections = f[2], Speed = speed, LoopPath = f[4], LoopKey = f[5] });
+        }
+        return list;
+    }
+
+    static void Store(List<Entry> list)
+    {
+        var recs = new List<string>();
+        foreach (var e in list)
+            recs.Add(string.Join(FieldSep.ToString(), new[] { e.Name, e.Path, e.Sections, e.Speed.ToString(Inv), e.LoopPath, e.LoopKey }));
+        Config.VideoLib = string.Join(RecordSep.ToString(), recs);
+    }
+
+    static Entry Find(List<Entry> list, string path)
+    {
+        foreach (var e in list) if (string.Equals(e.Path, path, StringComparison.OrdinalIgnoreCase)) return e;
+        return null;
+    }
+
+    // the saved videos whose files still exist, with the current video always among them
+    public static List<Entry> All()
+    {
+        Remember();
+        var list = Parse();
+        list.RemoveAll(e => !File.Exists(e.Path));
+        return list;
+    }
+
+    public static string CurrentName()
+    {
+        var e = Find(Parse(), Config.Video);
+        return e != null ? e.Name : "Video";
+    }
+
+    // copies the current video's settings into the library (a video chosen before the library existed is added)
+    public static void Remember()
+    {
+        if (Config.Video.Length == 0) return;
+        var list = Parse();
+        var e = Find(list, Config.Video);
+        if (e == null)
+        {
+            string name = System.IO.Path.GetFileNameWithoutExtension(Config.Video);
+            list.Add(e = new Entry { Name = name == "wallpaper" ? "My video" : name, Path = Config.Video });
+        }
+        e.Sections = Config.VideoSections;
+        e.Speed = Config.VideoSpeed;
+        e.LoopPath = Config.VideoLoop;
+        e.LoopKey = Config.VideoLoopKey;
+        Store(list);
+    }
+
+    public static void Use(Entry e)
+    {
+        Remember();
+        Config.Video = e.Path;
+        Config.VideoSections = e.Sections;
+        Config.VideoSpeed = e.Speed;
+        Config.VideoStart = Config.VideoEnd = 0;
+        Config.VideoLoop = e.LoopPath;
+        Config.VideoLoopKey = e.LoopKey;
+        Config.Wallpaper = "video";
+        Config.Save();
+        Loop.EnsureAsync();
+    }
+
+    public static void Add(string name, string path)
+    {
+        Remember();
+        var list = Parse();
+        var e = Find(list, path);
+        if (e == null) list.Add(e = new Entry { Path = path });
+        e.Name = name;
+        e.Sections = ""; e.Speed = 1; e.LoopPath = ""; e.LoopKey = "";
+        Store(list);
+        Use(e);
+    }
+
+    public static void Rename(string path, string name)
+    {
+        var list = Parse();
+        var e = Find(list, path);
+        if (e == null) return;
+        e.Name = name;
+        Store(list);
+        Config.Save();
+    }
+
+    // a finished loop build: stored with its video, and made current if that video is still the one in use
+    public static void SetLoop(string video, string loopPath, string key)
+    {
+        if (string.Equals(Config.Video, video, StringComparison.OrdinalIgnoreCase)) { Config.VideoLoop = loopPath; Config.VideoLoopKey = key; }
+        var list = Parse();
+        var e = Find(list, video);
+        if (e != null) { e.LoopPath = loopPath; e.LoopKey = key; Store(list); }
+        Config.Save();
     }
 }
 
