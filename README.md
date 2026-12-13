@@ -29,6 +29,8 @@ Ctrl+L locks at any time. Your settings are restored on unlock, after a crash, o
 
 Use Windows locking when you need to protect access to your session. The privacy cover's keyboard blocking, foreground handling and crash watchdog are convenience safeguards, not a replacement for Windows security. Do not rely on the cover against someone who can control processes or modify your user files.
 
+When something the cover cannot reach takes the focus, such as Task Manager opened from Ctrl+Alt+Del (it runs as administrator, so its keys cannot be blocked), the cover locks Windows straight away; after you sign back in to Windows it stays up and asks for your LidGuard password as usual. Xbox Game Bar, which draws above every window, is closed if it opens. These hand-offs are only as strong as your Windows password.
+
 ## Build and run
 
 Requires 64-bit Windows with the .NET Framework 4.x compiler and desktop components. Video playback uses Windows Media Foundation; availability depends on Windows edition and installed codecs.

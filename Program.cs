@@ -43,6 +43,9 @@ static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool LockWorkStation();
+    [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("advapi32.dll")] public static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
     [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, int[] data, uint ini);
     public static readonly Guid LidSwitchState = new Guid("BA3E0F4D-B817-4094-A2D1-D56379E6A0F3");
@@ -54,6 +57,19 @@ static class Native
     public static readonly IntPtr HWND_BROADCAST = (IntPtr)0xffff, HWND_TOPMOST = (IntPtr)(-1);
     public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
     public static readonly uint MyPid = (uint)Process.GetCurrentProcess().Id;
+
+    // true when this process cannot look inside another one: an administrator window such as
+    // Task Manager. Windows keeps those out of reach, so LidGuard can neither cover nor close them.
+    public static bool IsOutOfReach(uint pid)
+    {
+        IntPtr p = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+        if (p == IntPtr.Zero) return true;
+        IntPtr token;
+        bool ok = OpenProcessToken(p, 0x8, out token);   // TOKEN_QUERY
+        if (ok) CloseHandle(token);
+        CloseHandle(p);
+        return !ok;
+    }
 
     public static bool OwnsForeground()
     {
@@ -548,6 +564,10 @@ static class KeyBlock
     static IntPtr hook = IntPtr.Zero;
     static Thread thread;
     static uint threadId;
+    // the blocked Win keys never reach Windows, so whether one is held is tracked here. A held key
+    // repeats about 30 times a second, so the state lapses on its own if a release is ever missed
+    // and can never leave the password box deaf.
+    static int winHeldUntil;
 
     [StructLayout(LayoutKind.Sequential)]
     struct KBD { public uint vk, scan, flags, time; public IntPtr extra; }
@@ -584,13 +604,17 @@ static class KeyBlock
     {
         if (n >= 0)
         {
+            var k = (KBD)Marshal.PtrToStructure(l, typeof(KBD));
+            uint vk = k.vk;
+            if (vk == 0x5B || vk == 0x5C) winHeldUntil = (k.flags & 0x80) != 0 ? 0 : Environment.TickCount + 1000;
             // keys only ever go to the cover; anything aimed at a window behind it is dropped
             if (!Native.OwnsForeground()) return (IntPtr)1;
-            var k = (KBD)Marshal.PtrToStructure(l, typeof(KBD));
             bool alt = (k.flags & 0x20) != 0;
             bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
-            uint vk = k.vk;
             if (vk == 0x5B || vk == 0x5C || vk == 0x5D) return (IntPtr)1;            // Win keys, Menu key
+            // nothing typed while a Win key is held gets through: Xbox Game Bar still reacts to Win+G
+            // when only the Win key is dropped, and its overlay sits above every other window
+            if (winHeldUntil != 0 && Environment.TickCount - winHeldUntil < 0) return (IntPtr)1;
             if (alt && (vk == 0x09 || vk == 0x1B || vk == 0x73)) return (IntPtr)1;     // Alt+Tab, Alt+Esc, Alt+F4
             if (ctrl && vk == 0x1B) return (IntPtr)1;                                  // Ctrl+Esc, Ctrl+Shift+Esc
             if (vk == 0x2C) return (IntPtr)1;                                          // Print Screen (opens the Snipping Tool)
@@ -699,7 +723,9 @@ static class Guard
                 Native.ShowWindow(h, cmd);
     }
 
-    static void StartWatchdog()
+    // also called every tick while locked: a watchdog that was ended is started again, so it cannot
+    // be removed first to make ending LidGuard itself go unnoticed
+    public static void StartWatchdog()
     {
         try
         {
@@ -1062,7 +1088,8 @@ class LockSession
         SystemEvents.DisplaySettingsChanged += OnDisplays;
         Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED);
         Power.EnterWorkModeAsync();
-        timer.Tick += (a, b) => { Guard.HideTaskbars(); foreach (var c in covers) c.Keepalive(); };
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+        timer.Tick += (a, b) => { Guard.HideTaskbars(); Guard.StartWatchdog(); foreach (var c in covers) c.Keepalive(); CheckForeground(); };
         timer.Start();
         foreach (var c in covers) c.Keepalive();
     }
@@ -1074,6 +1101,43 @@ class LockSession
     void OnForeground(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time)
     {
         if (!Closing && main != null) main.Keepalive();
+        CheckForeground();
+    }
+
+    // Xbox Game Bar draws above every window, so it cannot be covered; it is closed instead
+    static readonly string[] Overlays = { "GameBar", "GameBarFTServer", "XboxGameBarWidgets", "XboxPcAppFT" };
+    DateTime strayedSince = DateTime.MinValue;
+    bool handedToWindows, windowsSignedIn;
+
+    // when another window keeps the focus, the cover could not take it back. An administrator window
+    // (Task Manager, from Ctrl+Alt+Del) is out of LidGuard's reach and would take keys LidGuard
+    // cannot block, so Windows is locked at once; anything else gets a moment to be pushed back first.
+    void CheckForeground()
+    {
+        if (Closing) return;
+        IntPtr h = Native.GetForegroundWindow();
+        uint pid;
+        Native.GetWindowThreadProcessId(h, out pid);
+        // no foreground at all is the Ctrl+Alt+Del screen, a UAC prompt or the Windows lock itself
+        if (h == IntPtr.Zero || pid == 0 || pid == Native.MyPid) { strayedSince = DateTime.MinValue; return; }
+        foreach (var name in Overlays)
+            foreach (var p in Process.GetProcessesByName(name))
+                using (p) try { p.Kill(); } catch { }
+        if (strayedSince == DateTime.MinValue) strayedSince = DateTime.Now;
+        // someone who has signed in to Windows since is the owner: keep pushing back, but do not lock again
+        if (handedToWindows || windowsSignedIn) return;
+        if (Native.IsOutOfReach(pid) || DateTime.Now - strayedSince > TimeSpan.FromSeconds(1.5))
+        {
+            handedToWindows = true;
+            Native.LockWorkStation();
+        }
+    }
+
+    void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason != SessionSwitchReason.SessionUnlock || !handedToWindows) return;
+        windowsSignedIn = true;
+        strayedSince = DateTime.MinValue;
     }
 
     // a screen plugged in (or a resolution change) while locked gets covered too
@@ -1131,6 +1195,7 @@ class LockSession
         KeyBlock.Remove();
         if (foreground != IntPtr.Zero) { Native.UnhookWinEvent(foreground); foreground = IntPtr.Zero; }
         SystemEvents.DisplaySettingsChanged -= OnDisplays;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         Guard.Release();
         Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
         Power.RestoreAsync();
