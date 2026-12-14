@@ -13,3 +13,6 @@ jobs:
       - name: Recovery regression tests
         shell: powershell
         run: ./tests/run.ps1
+      - name: Security probe compiles (it needs a desktop to run)
+        shell: powershell
+        run: ./tests/security/run.ps1 -CompileOnly
