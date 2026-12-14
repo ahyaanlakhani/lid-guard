@@ -11,6 +11,11 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyTitle("LidGuard")]
+[assembly: System.Reflection.AssemblyProduct("LidGuard")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+
 static class Native
 {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
