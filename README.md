@@ -119,6 +119,30 @@ Older three-value journals have no plan GUID. Automatic recovery preserves these
 
 The tests use simulated power and Windows session operations; they never change machine power settings or lock Windows. They cover plan switching, original values, failed writes, corrupt journals, legacy recovery files, timer boundaries, charger changes, battery cutoffs, missing telemetry, Windows sign-in, lock confirmation, lock/monitor startup failures, session cleanup, recovery retries, and display-off requests after lock confirmation. GitHub Actions builds and runs these tests on Windows.
 
+### Security probe
+
+```powershell
+.\tests\security\run.ps1
+```
+
+This locks an isolated test copy of LidGuard, with its own data folder and a throwaway password. It then tries the known ways past the cover:
+- Windows shortcuts, Game Bar, Alt+Tab, Start, Task Manager and screenshot keys
+- accessibility shortcuts and media keys
+- an app taking the focus
+- ending the watchdog
+- a second launch
+- guessing the password
+
+Every check that passes is a way in that stays closed. It needs an interactive desktop and no other LidGuard running. Add `-IncludeWindowsLock` to also check that Task Manager hands over to the Windows lock; you sign back in to let it finish. CI compiles the probe but cannot run it.
+
+### Agents
+
+`.claude/agents/` holds two Claude Code agents for this repository:
+- `security-agent` owns the cover's threat model and the security probe.
+- `test-agent` owns the build and the test suites.
+
+Both stop only the processes they started, never stop a locked LidGuard, and report what they could not test.
+
 Before a release, manually verify on a test machine: lid close/open on AC and battery, multi-monitor changes, cover unlock, process crash/watchdog recovery, failed restoration, installation/uninstall, Windows lock/sign-in, secure session timeout, charger disconnect, battery threshold, lock failure, and crash recovery during a secure session. Automated checks do not exercise those desktop interactions.
 
 ## Data and limitations
