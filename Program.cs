@@ -1404,6 +1404,14 @@ class LockSession
     void CheckForeground()
     {
         if (Closing) return;
+        // a new or different virtual desktop is showing: the covers move there before anything else
+        bool moved = false;
+        foreach (var c in covers) if (!c.IsDisposed && VirtualDesktops.BringHere(c.Handle)) moved = true;
+        if (moved)
+        {
+            if (main != null) main.Keepalive();
+            AttemptLog.Record("Cover followed a switch to another virtual desktop");
+        }
         IntPtr h = Native.GetForegroundWindow();
         uint pid;
         Native.GetWindowThreadProcessId(h, out pid);

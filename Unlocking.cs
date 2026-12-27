@@ -217,3 +217,72 @@ sealed class BluetoothWatch : IDisposable
 
     public void Dispose() { timer.Dispose(); }
 }
+
+// Virtual desktops: a cover only exists on the desktop it was opened on, so a new desktop (Win+Ctrl+D)
+// or a switch to another one would show the real desktop. Windows lets an app move its own windows
+// to another desktop; the lock uses that to bring every cover to whichever desktop is showing.
+static class VirtualDesktops
+{
+    [ComImport, Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IVirtualDesktopManager
+    {
+        [PreserveSig] int IsWindowOnCurrentVirtualDesktop(IntPtr window, out int onCurrent);
+        [PreserveSig] int GetWindowDesktopId(IntPtr window, out Guid desktop);
+        [PreserveSig] int MoveWindowToDesktop(IntPtr window, ref Guid desktop);
+    }
+
+    static IVirtualDesktopManager manager;
+    static bool unavailable;
+
+    // created on first use, on the window thread
+    static IVirtualDesktopManager Manager
+    {
+        get
+        {
+            if (manager == null && !unavailable)
+                try { manager = (IVirtualDesktopManager)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A"))); }
+                catch { unavailable = true; }
+            return manager;
+        }
+    }
+
+    // true when the window is on the desktop that is showing (or when Windows cannot say)
+    public static bool IsShowing(IntPtr window)
+    {
+        var m = Manager;
+        int on;
+        return m == null || m.IsWindowOnCurrentVirtualDesktop(window, out on) != 0 || on != 0;
+    }
+
+    // the desktop that is showing, as Explorer records it (Windows 11, then the Windows 10 location)
+    public static Guid Current
+    {
+        get
+        {
+            foreach (var key in new[] { @"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\" + System.Diagnostics.Process.GetCurrentProcess().SessionId + @"\VirtualDesktops",
+                                        @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops" })
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(key))
+                    {
+                        var bytes = k == null ? null : k.GetValue("CurrentVirtualDesktop") as byte[];
+                        if (bytes != null && bytes.Length == 16) return new Guid(bytes);
+                    }
+                }
+                catch { }
+            return Guid.Empty;
+        }
+    }
+
+    // moves the window to the desktop that is showing; true when it had to move
+    public static bool BringHere(IntPtr window)
+    {
+        try
+        {
+            if (IsShowing(window)) return false;
+            var id = Current;
+            return id != Guid.Empty && Manager.MoveWindowToDesktop(window, ref id) == 0;
+        }
+        catch { return false; }
+    }
+}
