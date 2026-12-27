@@ -1118,7 +1118,30 @@ class CoverForm : Form
 
     protected override void OnPaintBackground(PaintEventArgs e) { }
 
+    // GDI+ reports "out of memory" when the screen is briefly unavailable: Windows switching to its own
+    // lock or sign-in screen, or a display turning off with the lid closed. An exception that leaves
+    // OnPaint makes WinForms draw a red cross over the window until it closes, so a failed frame is
+    // skipped and painted again on the next keepalive tick. The first failure of a run is logged.
+    int paintFailures;
+    bool repaintPending;
+
     protected override void OnPaint(PaintEventArgs e)
+    {
+        try
+        {
+            PaintCover(e);
+            paintFailures = 0;
+        }
+        catch (Exception ex)
+        {
+            if (!(ex is OutOfMemoryException || ex is System.Runtime.InteropServices.ExternalException || ex is ArgumentException || ex is InvalidOperationException)) throw;
+            if (paintFailures++ == 0) CrashLog.Write("cover paint (skipped a frame)", ex);
+            try { using (var b = new SolidBrush(BackColor)) e.Graphics.FillRectangle(b, ClientRectangle); } catch { }
+            repaintPending = true;
+        }
+    }
+
+    void PaintCover(PaintEventArgs e)
     {
         EnsureLayer();
         var g = e.Graphics;
@@ -1256,6 +1279,7 @@ class CoverForm : Form
     // keep this cover above everything (even other topmost windows), focused, and the clock current
     public void Keepalive()
     {
+        if (repaintPending) { repaintPending = false; Invalidate(); }
         Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         var now = DateTime.Now;
         if (now.ToString("yyyyMMddHHmm") != (layerKey.Length > 0 ? layerKey.Split('|')[1] : "")) Invalidate();
