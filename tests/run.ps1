@@ -16,3 +16,9 @@ if ($LASTEXITCODE) { throw 'Work policy tests failed' }
 if ($LASTEXITCODE) { throw 'Session test compilation failed' }
 & "$PSScriptRoot\..\bin\SecureSessionTests.exe"
 if ($LASTEXITCODE) { throw 'Secure session tests failed' }
+
+
+& $csc /nologo /target:exe /main:FeatureTests "/out:$PSScriptRoot\..\bin\FeatureTests.exe" $LidGuardRefs $LidGuardSources "$PSScriptRoot\FeatureTests.cs"
+if ($LASTEXITCODE) { throw 'Feature test compilation failed' }
+& "$PSScriptRoot\..\bin\FeatureTests.exe"
+if ($LASTEXITCODE) { throw 'Feature tests failed' }
