@@ -107,7 +107,7 @@ class CasualForm : Form
     readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 1000 };
     bool toldAboutTray;
 
-    static readonly string[] AgentNames = { "Claude Code", "Codex", "Gemini CLI" };
+    const int AgentRows = 4;   // the busiest agents first; the rest of the rows list ones that are not running
     static readonly int[] Minutes = { 15, 30, 60, 120, 300, 1440 };
     static readonly string[] PickLabels = { "15m", "30m", "1h", "2h", "5h", "∞" };   // the last is the longest timer (24 h)
     const int DefaultMinutes = 120, FeedRows = 4;
@@ -168,13 +168,13 @@ class CasualForm : Form
         y = agentsLbl.Bottom + Ui.S(6);
         var agents = new Card();
         int rowH = Ui.S(50);
-        agents.SetBounds(pad, y, w, rowH * AgentNames.Length);
-        agentNames = new Label[AgentNames.Length];
-        agentStates = new Label[AgentNames.Length];
-        for (int i = 0; i < AgentNames.Length; i++)
+        agents.SetBounds(pad, y, w, rowH * AgentRows);
+        agentNames = new Label[AgentRows];
+        agentStates = new Label[AgentRows];
+        for (int i = 0; i < AgentRows; i++)
         {
             if (i > 0) agents.Dividers.Add(i * rowH);
-            agentNames[i] = Ui.Lbl(AgentNames[i], Ui.F(11));
+            agentNames[i] = Ui.Lbl(AgentWatch.Known[i], Ui.F(11));
             agentNames[i].SetBounds(Ui.S(16), i * rowH + Ui.S(8), w - Ui.S(230), Ui.S(22));
             agentStates[i] = Ui.Lbl("Not running", Ui.F(9.5f, "Semibold"), "muted");
             agentStates[i].TextAlign = ContentAlignment.MiddleRight;
@@ -204,13 +204,16 @@ class CasualForm : Form
         y = optionsLbl.Bottom + Ui.S(6);
         var options = new Card();
         int setH = Ui.S(54);
-        options.SetBounds(pad, y, w, setH * 3);
+        options.SetBounds(pad, y, w, setH * 4);
         endWhenQuiet = new Toggle { Checked = true };
         dark = new Toggle { Checked = Config.Dark };
         startup = new Toggle { Checked = Startup.Enabled };
         quietSub = AddSettingRow(options, 0, setH, "End when agents finish", "", endWhenQuiet);
         AddSettingRow(options, 1, setH, "Dark mode", "Matches the window colours", dark);
         AddSettingRow(options, 2, setH, "Start with Windows", "Stay in the tray after a restart", startup);
+        var more = new RButton { Text = "Open", Size = new Size(Ui.S(80), Ui.S(32)) };
+        AddSettingRow(options, 3, setH, "More settings", "Phone alerts, agents, automation, unlock options", null, more);
+        more.Click += (a, e) => app.ShowSettings();
         endWhenQuiet.CheckedChanged += (a, e) => UpdateQuietText();
         dark.CheckedChanged += (a, e) => { Config.Dark = dark.Checked; Config.Save(); ApplyTheme(); };
         startup.CheckedChanged += (a, e) => Startup.Set(startup.Checked);
@@ -261,16 +264,17 @@ class CasualForm : Form
     }
 
     // one row of the options card: title and muted subtitle on the left, a toggle on the right
-    Label AddSettingRow(Card card, int row, int rowH, string title, string sub, Toggle toggle)
+    Label AddSettingRow(Card card, int row, int rowH, string title, string sub, Toggle toggle, Control right = null)
     {
+        Control control = (Control)toggle ?? right;
         int top = row * rowH;
         if (row > 0) card.Dividers.Add(top);
         var t = Ui.Lbl(title, Ui.F(11));
         t.SetBounds(Ui.S(16), top + Ui.S(9), card.Width - Ui.S(90), Ui.S(22));
         var s = Ui.Lbl(sub, Ui.F(9), "muted");
         s.SetBounds(Ui.S(16), top + Ui.S(30), card.Width - Ui.S(90), Ui.S(18));
-        toggle.Location = new Point(card.Width - Ui.S(16) - toggle.Width, top + (rowH - toggle.Height) / 2);
-        card.Controls.AddRange(new Control[] { t, s, toggle });
+        control.Location = new Point(card.Width - Ui.S(16) - control.Width, top + (rowH - control.Height) / 2);
+        card.Controls.AddRange(new Control[] { t, s, control });
         return s;
     }
 
@@ -293,6 +297,8 @@ class CasualForm : Form
         Invalidate(true);
     }
 
+    static int Rank(AgentWatch.Status s) { return s.NeedsInput ? 0 : s.Working ? 1 : 2; }
+
     static string Plural(int n, string word) { return n + " " + word + (n == 1 ? "" : "s"); }
 
     static int MinutesSince(DateTime since) { return (int)Math.Max(1, Math.Round((DateTime.Now - since).TotalMinutes)); }
@@ -302,6 +308,7 @@ class CasualForm : Form
     {
         int working = 0;
         foreach (var s in found) if (s.Working) working++;
+        foreach (var s in found) if (s.NeedsInput) return s.Name + " is waiting for you." + (on ? " Staying awake meanwhile." : "");
         if (on && working > 0) return "Working on " + Plural(working, "agent") + ". Staying up until they finish.";
         if (on) return app.WorkStatus + ". Nothing is working right now.";
         return "Turn on, or pick how long below.";
@@ -318,14 +325,25 @@ class CasualForm : Form
         heroSub.Text = HeroText(found, on);
         powerBtn.Text = on ? "Turn off" : "Turn on";
 
-        for (int i = 0; i < AgentNames.Length; i++)
+        // running agents first (waiting for you, then working, then idle), then ones that are not running
+        found.Sort((a, b) => Rank(a).CompareTo(Rank(b)));
+        var rows = new List<string>();
+        foreach (var s in found) if (rows.Count < AgentRows) rows.Add(s.Name);
+        foreach (var name in AgentWatch.Known) if (rows.Count < AgentRows && !rows.Contains(name)) rows.Add(name);
+        for (int i = 0; i < AgentRows; i++)
         {
             AgentWatch.Status status = null;
-            foreach (var s in found) if (s.Name == AgentNames[i]) status = s;
+            foreach (var s in found) if (s.Name == rows[i]) status = s;
+            agentNames[i].Text = rows[i];
             if (status == null)
             {
                 agentStates[i].Text = "Not running";
                 agentStates[i].ForeColor = Theme.Current.Muted;
+            }
+            else if (status.NeedsInput)
+            {
+                agentStates[i].Text = "Needs you · " + Plural(status.Sessions, "session");
+                agentStates[i].ForeColor = Theme.Current.Danger;
             }
             else if (status.Working)
             {
@@ -350,10 +368,11 @@ class CasualForm : Form
             }
             if (i >= events.Count) { feedRows[i].Text = ""; continue; }
             var e = events[i];
-            feedRows[i].Text = e.Time.ToString("HH:mm") + "   " + (e.Started
-                ? e.Name + " started working"
+            feedRows[i].Text = e.Time.ToString("HH:mm") + "   " + (e.NeedsInput ? e.Name + " needs your input"
+                : e.Started ? e.Name + " started working"
+                : e.Worked < TimeSpan.FromSeconds(30) ? e.Name + " finished its turn"
                 : e.Name + " finished · worked " + Math.Max(1, (int)Math.Round(e.Worked.TotalMinutes)) + " min");
-            feedRows[i].ForeColor = e.Started ? Theme.Current.Accent : Theme.Current.Success;
+            feedRows[i].ForeColor = e.NeedsInput ? Theme.Current.Danger : e.Started ? Theme.Current.Accent : Theme.Current.Success;
         }
     }
 }

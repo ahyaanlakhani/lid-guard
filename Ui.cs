@@ -616,11 +616,14 @@ class MainForm : Form
         // security
         var securityLbl = Section("SECURITY", settings.Bottom + Ui.S(22), x2);
         var security = new Card();
-        security.SetBounds(x2, securityLbl.Bottom + Ui.S(8), w, Ui.S(62) * 2);
+        security.SetBounds(x2, securityLbl.Bottom + Ui.S(8), w, Ui.S(62) * 3);
         var pwBtn = new RButton { Text = "Change", Size = new Size(Ui.S(96), Ui.S(34)) };
         keyBtn = new RButton { Size = new Size(Ui.S(96), Ui.S(34)) };
         Row(security, 0, "Password", "Unlocks the lock screen", pwBtn);
         keySub = Row(security, 1, "Secret key", "", keyBtn);
+        var moreBtn = new RButton { Text = "Settings", Size = new Size(Ui.S(96), Ui.S(34)) };
+        Row(security, 2, "More", "Phone alerts, agents, USB key, Hello", moreBtn);
+        moreBtn.Click += (a, e) => app.ShowSettings();
 
         // lock screen personalisation
         var lockLbl = Section("LOCK SCREEN", pad, x3);

@@ -1106,6 +1106,7 @@ class CoverForm : Form
 
         string sub = message;
         if (sub.Length == 0 && Control.IsKeyLocked(Keys.CapsLock)) sub = "Caps Lock is on";
+        if (sub.Length == 0 && Hello.Enabled) sub = session.Verifying ? "Waiting for Windows Hello..." : "Press F2 or click your picture for Windows Hello";
         if (sub.Length > 0)
             Shadowed(g, sub, Fnt("Segoe UI Variable Text Semibold", 10), message.Length > 0 ? Color.FromArgb(255, 214, 222) : White, rMsg, StringAlignment.Center);
         if (session.KeyAvailable)
@@ -1187,6 +1188,7 @@ class CoverForm : Form
     {
         if (!primary) return base.ProcessCmdKey(ref msg, keyData);
         if (keyData == Keys.Enter) { Submit(); return true; }
+        if (keyData == Keys.F2 && Hello.Enabled) { session.TryHello(Handle); return true; }
         if (keyData == Keys.Tab || keyData == (Keys.Shift | Keys.Tab)) { ToggleKeyMode(); return true; }
         if (keyData == Keys.Escape) { input.Clear(); if (keyMode) keyMode = false; Changed(); return true; }
         if (keyData == (Keys.Control | Keys.Back)) { input.Clear(); Changed(); return true; }
@@ -1255,9 +1257,10 @@ class CoverForm : Form
         base.OnMouseMove(e);
         if (!primary) return;
         bool l = session.KeyAvailable && rLink.Contains(e.Location), t = rTheme.Contains(e.Location), a = input.Count > 0 && rArrow.Contains(e.Location);
+        bool face = Hello.Enabled && rAvatar.Contains(e.Location);
         if (l != hoverLink || a != hoverArrow) { hoverLink = l; hoverArrow = a; Invalidate(Rectangle.Ceiling(RectangleF.Inflate(rLogin, S(20), S(4)))); }
         if (t != hoverTheme) { hoverTheme = t; layerKey = ""; Invalidate(Rectangle.Ceiling(bar)); }
-        Cursor = l || t || a ? Cursors.Hand : Cursors.Default;
+        Cursor = l || t || a || face ? Cursors.Hand : Cursors.Default;
     }
 
     protected override void OnMouseClick(MouseEventArgs e)
@@ -1267,6 +1270,7 @@ class CoverForm : Form
         if (session.KeyAvailable && rLink.Contains(e.Location)) ToggleKeyMode();
         else if (rTheme.Contains(e.Location)) { Config.Dark = !Config.Dark; Config.Save(); session.ApplyTheme(); }
         else if (input.Count > 0 && rArrow.Contains(e.Location)) Submit();
+        else if (Hello.Enabled && rAvatar.Contains(e.Location)) session.TryHello(Handle);
     }
 
     public void Apply()
@@ -1284,7 +1288,7 @@ class CoverForm : Form
         var now = DateTime.Now;
         if (now.ToString("yyyyMMddHHmm") != (layerKey.Length > 0 ? layerKey.Split('|')[1] : "")) Invalidate();
         if (!primary) return;
-        if (Native.GetForegroundWindow() != Handle) Native.ForceForeground(Handle);
+        if (Native.GetForegroundWindow() != Handle && !session.Verifying) Native.ForceForeground(Handle);
         if (now.Second != lastSecond) { lastSecond = now.Second; Invalidate(Rectangle.Ceiling(rTimer)); }
         if (input.Count == 0) Invalidate(Rectangle.Ceiling(rPill));   // caret blink
     }

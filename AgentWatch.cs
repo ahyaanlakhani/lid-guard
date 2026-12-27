@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-// Watches AI coding agents (Claude Code, Codex, Gemini CLI) and reports which are running and which are busy.
+// Watches AI coding agents (Claude Code, Codex, Gemini CLI, Cursor Agent, Copilot CLI, OpenCode, Amp, Aider) and reports which are running and which are busy.
 // An agent counts as busy when its process tree (the agent plus everything it started) used CPU in two
 // samples in a row. An open but idle agent uses almost no CPU, so it does not count as work.
 internal sealed class AgentWatch : IDisposable
@@ -22,7 +22,26 @@ internal sealed class AgentWatch : IDisposable
         new KeyValuePair<string, string>("@openai/codex", "Codex"),
         new KeyValuePair<string, string>("@google/gemini-cli", "Gemini CLI"),
         new KeyValuePair<string, string>("gemini-cli", "Gemini CLI"),
+        new KeyValuePair<string, string>("@github/copilot", "Copilot CLI"),
+        new KeyValuePair<string, string>("@sourcegraph/amp", "Amp"),
+        new KeyValuePair<string, string>("opencode-ai", "OpenCode"),
+        new KeyValuePair<string, string>("cursor-agent", "Cursor Agent"),
+        new KeyValuePair<string, string>("/scripts/aider", "Aider"),
+        new KeyValuePair<string, string>("-m aider", "Aider"),
     };
+    // agents that run as their own executable, by file name
+    static readonly KeyValuePair<string, string>[] Executables =
+    {
+        new KeyValuePair<string, string>("codex", "Codex"),
+        new KeyValuePair<string, string>("gemini", "Gemini CLI"),
+        new KeyValuePair<string, string>("cursor-agent", "Cursor Agent"),
+        new KeyValuePair<string, string>("opencode", "OpenCode"),
+        new KeyValuePair<string, string>("amp", "Amp"),
+        new KeyValuePair<string, string>("aider", "Aider"),
+        new KeyValuePair<string, string>("copilot", "Copilot CLI"),
+    };
+    // every agent LidGuard knows, in the order the window lists them
+    internal static readonly string[] Known = { "Claude Code", "Codex", "Gemini CLI", "Cursor Agent", "Copilot CLI", "OpenCode", "Amp", "Aider" };
 
     // one agent kind as the window shows it
     internal sealed class Status
@@ -31,6 +50,7 @@ internal sealed class AgentWatch : IDisposable
         internal int Sessions;
         internal bool Working;
         internal DateTime Since;        // when the current working period began (only while working)
+        internal bool NeedsInput;       // it said it is waiting for you (a permission prompt or a question)
     }
 
     // something an agent did: it started working, or it finished
@@ -40,6 +60,7 @@ internal sealed class AgentWatch : IDisposable
         internal string Name;
         internal bool Started;          // false = it finished
         internal TimeSpan Worked;       // for a finish: how long it had been working
+        internal bool NeedsInput;       // it asked for you; Started is false
     }
 
     // called on a background thread for each start or finish
@@ -65,7 +86,61 @@ internal sealed class AgentWatch : IDisposable
     // agent sessions found at the last sample (0 = no agent is running)
     internal int Agents { get { lock (gate) { int n = 0; foreach (var s in statuses) n += s.Sessions; return n; } } }
     // each agent kind that is running, with its sessions and whether it is working
-    internal List<Status> Snapshot() { lock (gate) { var copy = new List<Status>(); foreach (var s in statuses) copy.Add(new Status { Name = s.Name, Sessions = s.Sessions, Working = s.Working, Since = s.Since }); return copy; } }
+    internal List<Status> Snapshot()
+    {
+        lock (gate)
+        {
+            var copy = new List<Status>();
+            foreach (var s in statuses) copy.Add(new Status { Name = s.Name, Sessions = s.Sessions, Working = s.Working, Since = s.Since, NeedsInput = WaitingForYou(s, DateTime.Now) });
+            return copy;
+        }
+    }
+
+    // ----- signals the agents send themselves (see AgentSignals) -----
+    readonly Dictionary<string, AgentSignals.Signal> lastSignal = new Dictionary<string, AgentSignals.Signal>();
+    readonly Dictionary<string, DateTime> hookFinish = new Dictionary<string, DateTime>(), cpuFinish = new Dictionary<string, DateTime>();
+    static readonly TimeSpan SameFinish = TimeSpan.FromSeconds(90), SignalLifetime = TimeSpan.FromHours(2);
+
+    // waiting for you: the last signal asked for input, and the agent has not gone back to work since
+    bool WaitingForYou(Status s, DateTime now)
+    {
+        AgentSignals.Signal sig;
+        if (!lastSignal.TryGetValue(s.Name, out sig) || sig.State != AgentSignals.NeedsInput || now - sig.Time > SignalLifetime) return false;
+        return !(s.Working && s.Since > sig.Time.AddSeconds(3));
+    }
+
+    internal void Apply(AgentSignals.Signal sig)
+    {
+        Event raised = null;
+        lock (gate)
+        {
+            lastSignal[sig.Agent] = sig;
+            if (sig.State == AgentSignals.NeedsInput)
+                raised = new Event { Time = sig.Time, Name = sig.Agent, NeedsInput = true };
+            else if (sig.State == AgentSignals.Finished && !AlreadyReported(cpuFinish, hookFinish, sig.Agent, sig.Time))
+            {
+                // the agent says it finished: report it now instead of waiting for the CPU to go quiet
+                DateTime since;
+                raised = new Event { Time = sig.Time, Name = sig.Agent, Worked = workingSince.TryGetValue(sig.Agent, out since) ? sig.Time - since : TimeSpan.Zero };
+            }
+            if (sig.State == AgentSignals.Finished) hookFinish[sig.Agent] = sig.Time;
+            if (raised != null)
+            {
+                events.Insert(0, raised);
+                if (events.Count > KeepEvents) events.RemoveRange(KeepEvents, events.Count - KeepEvents);
+            }
+        }
+        if (raised != null && OnEvent != null) OnEvent(raised);
+    }
+
+    // a finish reported both by the agent and by its CPU going quiet is shown once: the second report
+    // is dropped when the other source reported a finish shortly before, and this source has not since
+    static bool AlreadyReported(Dictionary<string, DateTime> other, Dictionary<string, DateTime> mine, string name, DateTime time)
+    {
+        DateTime theirs, ours;
+        if (!other.TryGetValue(name, out theirs) || (time - theirs).Duration() >= SameFinish) return false;
+        return !mine.TryGetValue(name, out ours) || ours < theirs;
+    }
     // the most recent starts and finishes, newest first
     internal List<Event> Events() { lock (gate) return new List<Event>(events); }
 
@@ -82,8 +157,10 @@ internal sealed class AgentWatch : IDisposable
         string n = BaseName(name);
         string p = (path ?? "").ToLowerInvariant().Replace('/', '\\');
         if (n == "claude") return p.Contains("\\claude-code\\") && !p.Contains("\\anthropicclaude\\") ? "Claude Code" : null;
-        if (n == "codex") return "Codex";
-        if (n == "gemini") return "Gemini CLI";
+        foreach (var exe in Executables)
+            if (n == exe.Key)
+                // the Microsoft Copilot app is also Copilot.exe; it comes from the Store, the CLI does not
+                return exe.Value == "Copilot CLI" && p.Contains("\\windowsapps\\") ? null : exe.Value;
         if (Array.IndexOf(Runtimes, n) < 0 || string.IsNullOrEmpty(commandLine)) return null;
         string c = commandLine.ToLowerInvariant().Replace('\\', '/');
         foreach (var package in Packages) if (c.Contains(package.Key)) return package.Value;
@@ -119,8 +196,9 @@ internal sealed class AgentWatch : IDisposable
 
             // only look closer at processes that could be an agent: a path or command line costs a system call
             string n = BaseName(entry.Name);
-            if (n != "claude" && n != "codex" && n != "gemini" && Array.IndexOf(Runtimes, n) < 0) continue;
-            string path = n == "claude" ? NativeProcesses.ExePath(entry.Pid) : null;
+            bool exe = n == "claude" || Array.Exists(Executables, x => x.Key == n);
+            if (!exe && Array.IndexOf(Runtimes, n) < 0) continue;
+            string path = n == "claude" || n == "copilot" ? NativeProcesses.ExePath(entry.Pid) : null;
             string commandLine = Array.IndexOf(Runtimes, n) >= 0 ? NativeProcesses.CommandLine(entry.Pid) : null;
             string kind = AgentKind(entry.Name, path, commandLine);
             if (kind != null) roots.Add(new KeyValuePair<int, string>(entry.Pid, kind));
@@ -131,6 +209,10 @@ internal sealed class AgentWatch : IDisposable
         // everything they start. A process belongs to the first agent that reaches it.
         int self = Process.GetCurrentProcess().Id;
         var claimed = new HashSet<int>();
+        // an agent started by another agent (Aider run from Claude Code, say) is measured as itself,
+        // not as part of the one that started it
+        var rootPids = new HashSet<int>();
+        foreach (var r in roots) rootPids.Add(r.Key);
         var perKind = new Dictionary<string, Status>();
         var used = new Dictionary<string, double>();
         var cpu = new Dictionary<int, TimeSpan>();
@@ -146,7 +228,7 @@ internal sealed class AgentWatch : IDisposable
             {
                 int pid = queue.Dequeue();
                 string name;
-                if (pid == self || (names.TryGetValue(pid, out name) && Array.IndexOf(Helpers, name) >= 0) || !claimed.Add(pid)) continue;
+                if (pid == self || (pid != root.Key && rootPids.Contains(pid)) || (names.TryGetValue(pid, out name) && Array.IndexOf(Helpers, name) >= 0) || !claimed.Add(pid)) continue;
                 List<int> kids;
                 if (children.TryGetValue(pid, out kids)) foreach (var k in kids) queue.Enqueue(k);
                 try
@@ -195,14 +277,15 @@ internal sealed class AgentWatch : IDisposable
                 }
                 else if (!status.Working && wasWorking)
                 {
-                    raised.Add(Finished(status.Name, now));
+                    var finished = Finished(status.Name, now);
+                    if (finished != null) raised.Add(finished);
                 }
                 if (status.Working) status.Since = workingSince[status.Name];
                 list.Add(status);
             }
             // an agent that stopped entirely while working has finished too
             foreach (var name in new List<string>(workingSince.Keys))
-                if (!perKind.ContainsKey(name)) raised.Add(Finished(name, now));
+                if (!perKind.ContainsKey(name)) { var finished = Finished(name, now); if (finished != null) raised.Add(finished); }
 
             statuses = list;
             foreach (var e in raised) events.Insert(0, e);
@@ -212,12 +295,16 @@ internal sealed class AgentWatch : IDisposable
         if (OnEvent != null) foreach (var e in raised) OnEvent(e);
     }
 
-    // ends a working period: forgets its start and returns the finish event
+    // ends a working period: forgets its start and returns the finish event, or null when the agent
+    // already reported this finish itself
     Event Finished(string name, DateTime now)
     {
         DateTime since;
         workingSince.TryGetValue(name, out since);
         workingSince.Remove(name);
+        bool duplicate = AlreadyReported(hookFinish, cpuFinish, name, now);
+        cpuFinish[name] = now;
+        if (duplicate) return null;
         return new Event { Time = now, Name = name, Started = false, Worked = now - since };
     }
 

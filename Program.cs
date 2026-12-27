@@ -76,6 +76,13 @@ static class Native
         return !ok;
     }
 
+    public static string ForegroundProcess()
+    {
+        uint pid;
+        GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        try { using (var p = Process.GetProcessById((int)pid)) return p.ProcessName; } catch { return ""; }
+    }
+
     public static bool OwnsForeground()
     {
         uint pid;
@@ -109,6 +116,9 @@ static class Program
         if (workWd >= 0 && workWd + 1 < args.Length) { SecureWorkSession.Watch(int.Parse(args[workWd + 1])); return; }
         int wd = Array.IndexOf(args, "--watchdog");
         if (wd >= 0 && wd + 1 < args.Length) { Guard.Watch(int.Parse(args[wd + 1])); return; }
+        // --lock, --status, --awake-while, --agent-signal ...: short commands that never start the tray app
+        int? command = Cli.Run(args);
+        if (command.HasValue) { Environment.ExitCode = command.Value; return; }
         bool recover = Array.IndexOf(args, "--recover") >= 0;
         bool background = Array.IndexOf(args, "--background") >= 0;
         bool first;
@@ -126,14 +136,15 @@ static class Program
             Application.SetCompatibleTextRenderingDefault(false);
             Power.RecoverIfStale();
             Guard.Release();
+            EnergySaver.Exit();   // a power mode left behind by a crash
             if (recover)
             {
                 Environment.ExitCode = RecoveryPending() ? 1 : 0;
                 return;
             }
             // a previous run died while locked: put the taskbar and the rest back
-            AppDomain.CurrentDomain.ProcessExit += (s, e) => { Power.RestoreNow(); Guard.Release(); };
-            SystemEvents.SessionEnding += (s, e) => { Power.RestoreNow(); Guard.Release(); };
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => { Power.RestoreNow(); Guard.Release(); EnergySaver.Exit(); };
+            SystemEvents.SessionEnding += (s, e) => { Power.RestoreNow(); Guard.Release(); EnergySaver.Exit(); };
             // unexpected errors are written to crash.log, so a failure can be looked at afterwards
             Application.ThreadException += (s, e) => CrashLog.Write("window thread", e.Exception);
             AppDomain.CurrentDomain.UnhandledException += (s, e) => CrashLog.Write("background", e.ExceptionObject as Exception ?? new Exception(String.Concat(e.ExceptionObject)));
@@ -142,7 +153,7 @@ static class Program
     }
     static bool RecoveryPending()
     {
-        return File.Exists(Path.Combine(Config.Dir, "restore.txt")) || Guard.Engaged || File.Exists(Path.Combine(Config.Dir, "dnd.flag"));
+        return File.Exists(Path.Combine(Config.Dir, "restore.txt")) || Guard.Engaged || File.Exists(Path.Combine(Config.Dir, "dnd.flag")) || EnergySaver.Active;
     }
 }
 
@@ -207,21 +218,47 @@ static class Config
                 else if (k == "videostart") double.TryParse(v, System.Globalization.NumberStyles.Float, inv, out VideoStart);
                 else if (k == "videoend") double.TryParse(v, System.Globalization.NumberStyles.Float, inv, out VideoEnd);
                 else if (k == "videospeed") { double.TryParse(v, System.Globalization.NumberStyles.Float, inv, out VideoSpeed); if (VideoSpeed < 0.25 || VideoSpeed > 2) VideoSpeed = 1; }
+                else extras[k] = v;
             }
         }
         catch { }
+    }
+
+    // settings added after 1.0 (alerts, automation, unlock methods) live here by name; unknown
+    // names are kept as they are, so an older or newer LidGuard never drops another's settings
+    static readonly Dictionary<string, string> extras = new Dictionary<string, string>();
+    public static string Get(string key, string fallback = "") { string v; lock (extras) return extras.TryGetValue(key, out v) ? v : fallback; }
+    public static bool On(string key, bool fallback = false) { string v = Get(key, null); return v == null ? fallback : v == "1"; }
+    public static void Set(string key, string value) { lock (extras) extras[key] = value ?? ""; Save(); }
+    public static void Set(string key, bool value) { Set(key, value ? "1" : "0"); }
+
+    // a salted hash of a secret that is not typed, such as the token on a USB key
+    public static string Seal(string secret) { string s, h; Store(secret, out s, out h); return s + ":" + h; }
+    public static bool Matches(string secret, string sealedValue)
+    {
+        int i = sealedValue.IndexOf(':');
+        return i > 0 && Check(secret, sealedValue.Substring(0, i), sealedValue.Substring(i + 1));
     }
 
     public static bool HasPassword { get { return hash.Length > 0; } }
     public static bool HasKey { get { return keyHash.Length > 0; } }
     public static bool HasPlace { get { return City.Length > 0 && (Lat != 0 || Lon != 0); } }
 
+    static readonly object saveGate = new object();
+
     public static void Save()
+    {
+        lock (saveGate) SaveNow();
+    }
+
+    static void SaveNow()
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         Directory.CreateDirectory(Dir);
-        File.WriteAllLines(FilePath, new[] { "salt=" + salt, "hash=" + hash, "dark=" + (Dark ? "1" : "0"), "ksalt=" + keySalt, "khash=" + keyHash, "hotkey=" + Hotkey,
-            "name=" + Name, "note=" + Note, "city=" + City, "lat=" + Lat.ToString(inv), "lon=" + Lon.ToString(inv), "video=" + Video, "videostart=" + VideoStart.ToString(inv), "videoend=" + VideoEnd.ToString(inv), "videosections=" + VideoSections, "videospeed=" + VideoSpeed.ToString(inv), "wallpaper=" + Wallpaper, "wallstyle=" + WallStyle, "mode=" + Mode, "videoloop=" + VideoLoop, "videoloopkey=" + VideoLoopKey, "videos=" + VideoLib });
+        var lines = new List<string> { "salt=" + salt, "hash=" + hash, "dark=" + (Dark ? "1" : "0"), "ksalt=" + keySalt, "khash=" + keyHash, "hotkey=" + Hotkey,
+            "name=" + Name, "note=" + Note, "city=" + City, "lat=" + Lat.ToString(inv), "lon=" + Lon.ToString(inv), "video=" + Video, "videostart=" + VideoStart.ToString(inv), "videoend=" + VideoEnd.ToString(inv), "videosections=" + VideoSections, "videospeed=" + VideoSpeed.ToString(inv), "wallpaper=" + Wallpaper, "wallstyle=" + WallStyle, "mode=" + Mode, "videoloop=" + VideoLoop, "videoloopkey=" + VideoLoopKey, "videos=" + VideoLib };
+        lock (extras) foreach (var pair in extras) lines.Add(pair.Key + "=" + pair.Value);
+        File.WriteAllLines(FilePath, lines);
     }
 
     static byte[] Derive(string input, byte[] s)
@@ -573,6 +610,7 @@ static class KeyBlock
     // repeats about 30 times a second, so the state lapses on its own if a release is ever missed
     // and can never leave the password box deaf.
     static int winHeldUntil;
+    public static volatile bool AllowCredentialUi;
 
     [StructLayout(LayoutKind.Sequential)]
     struct KBD { public uint vk, scan, flags, time; public IntPtr extra; }
@@ -612,8 +650,9 @@ static class KeyBlock
             var k = (KBD)Marshal.PtrToStructure(l, typeof(KBD));
             uint vk = k.vk;
             if (vk == 0x5B || vk == 0x5C) winHeldUntil = (k.flags & 0x80) != 0 ? 0 : Environment.TickCount + 1000;
-            // keys only ever go to the cover; anything aimed at a window behind it is dropped
-            if (!Native.OwnsForeground()) return (IntPtr)1;
+            // keys only ever go to the cover; anything aimed at a window behind it is dropped. The one
+            // exception is Windows' own Hello prompt while the cover asked for it (for a PIN)
+            if (!Native.OwnsForeground() && !(AllowCredentialUi && Native.ForegroundProcess() == "CredentialUIBroker")) return (IntPtr)1;
             bool alt = (k.flags & 0x20) != 0;
             bool ctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
             if (vk == 0x5B || vk == 0x5C || vk == 0x5D) return (IntPtr)1;            // Win keys, Menu key
@@ -765,7 +804,15 @@ class App : ApplicationContext
     readonly NotifyIcon tray;
     readonly MessageWindow msgWin;
     Form main;                  // MainForm (privacy) or CasualForm, by mode
-    AgentWatch casualWatch;     // runs in casual mode: the agent list, the activity feed and the notices
+    AgentWatch casualWatch;     // runs in casual mode, or for phone alerts: the agent list, the feed and the notices
+    readonly AgentSignals.Reader signals = new AgentSignals.Reader();
+    readonly Triggers triggers = new Triggers();
+    readonly System.Windows.Forms.Timer automation = new System.Windows.Forms.Timer { Interval = HeatGuard.Interval };
+    HeatGuard heat;
+    bool heatStarting, windowsLocked;
+    BluetoothWatch bluetooth;
+    SettingsForm settingsForm;
+    string updateUrl;
     Control anchor;             // UI thread anchor, for work that finishes on a background thread
     LockSession session;
     readonly SecureWorkSession work;
@@ -775,7 +822,12 @@ class App : ApplicationContext
     public App(bool background)
     {
         msgWin = new MessageWindow(this);
-        work = new SecureWorkSession(Balloon);
+        work = new SecureWorkSession(SessionReport);
+        work.AgentsFinished = () => anchor.BeginInvoke((Action)(() =>
+        {
+            if (PhoneAlerts.OnFinish) PhoneAlerts.Send("Agents finished", "No agent has been working for 10 minutes. " + (FinishAction.Current == "Nothing" ? "The session ended." : FinishAction.Current + " in 60 seconds."), "checkered_flag");
+            FinishAction.Run(Balloon);
+        }));
         var menu = MenuRenderer.NewMenu();
         var miLock = menu.Items.Add("Privacy cover", null, (a, e) => Lock());
         menu.Items.Add("Lock Windows securely", null, (a, e) => SecureLock());
@@ -785,12 +837,13 @@ class App : ApplicationContext
         var miRecoveryStatus = menu.Items.Add("", null);
         miRecoveryStatus.Enabled = false;
         var miOpen = menu.Items.Add("Open LidGuard", null, (a, e) => ShowMain());
+        var miSettings = menu.Items.Add("Settings...", null, (a, e) => ShowSettings());
         menu.Items.Add(new ToolStripSeparator());
         var miExit = menu.Items.Add("Exit", null, (a, e) => Quit());
         menu.Opening += (a, e) =>
         {
             miLock.Enabled = session == null && !work.Active;
-            miOpen.Enabled = miExit.Enabled = session == null;
+            miOpen.Enabled = miExit.Enabled = miSettings.Enabled = session == null;
             miWork.Enabled = session == null && !work.Active;
             miEndWork.Enabled = work.Active;
             miRecovery.Enabled = CanRetryRecovery;
@@ -799,11 +852,16 @@ class App : ApplicationContext
         };
         tray = new NotifyIcon { Icon = AppIcon.Small, Text = "LidGuard", ContextMenuStrip = menu, Visible = true };
         tray.MouseClick += (a, e) => { if (e.Button == MouseButtons.Left) ShowMain(); };
+        tray.BalloonTipClicked += (a, e) => { if (updateUrl != null) try { Process.Start(updateUrl); } catch { } };
 
         anchor = new Control();
         anchor.CreateControl();
-        if (Config.CasualMode) StartCasualWatch();
+        ApplySettings();
         ApplyHotkey(false);
+        automation.Tick += (a, e) => Automate();
+        automation.Start();
+        bluetooth = new BluetoothWatch(() => anchor.BeginInvoke((Action)WalkedAway));
+        SystemEvents.SessionSwitch += OnSessionSwitch;
         // have the wallpaper and weather ready before the first lock, so the cover appears instantly
         var size = Screen.PrimaryScreen.Bounds.Size;
         ThreadPool.QueueUserWorkItem(_ => { try { Wallpaper.Get(size); } catch { } });
@@ -812,7 +870,141 @@ class App : ApplicationContext
         if (!background || (!Config.HasPassword && !Config.CasualMode)) ShowMain();
     }
 
-    public void Balloon(string text) { tray.ShowBalloonTip(3000, "LidGuard", text, ToolTipIcon.Info); }
+    public void Balloon(string text) { updateUrl = null; tray.ShowBalloonTip(3000, "LidGuard", text, ToolTipIcon.Info); }
+
+    void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock) windowsLocked = true;
+        else if (e.Reason == SessionSwitchReason.SessionUnlock) windowsLocked = false;
+    }
+
+    // nobody is at the PC: the cover is up, a session keeps it awake, Windows is locked or the lid is
+    // closed. Agent alerts only go to the phone then; at the PC the tray notices are enough.
+    bool Away { get { return session != null || work.Active || windowsLocked || !msgWin.LidOpen; } }
+
+    // a session ended or needs attention: the tray says why, and so does the phone, unless it ended
+    // because someone stopped it, came back, or the agents finished (that alert is sent separately)
+    static readonly string[] Expected = { "Session ended.", "Stopped.", "Replaced by a new session.", "Windows sign-in ended", "No agent has been working" };
+    void SessionReport(string text)
+    {
+        Balloon(text);
+        foreach (var start in Expected) if (text.StartsWith(start)) return;
+        if (PhoneAlerts.OnPower) PhoneAlerts.Send("LidGuard session", text, "zzz");
+    }
+
+    // settings that decide what runs in the background
+    public void ApplySettings()
+    {
+        if (Config.CasualMode || PhoneAlerts.Enabled || Triggers.OnAgent) StartCasualWatch(); else StopCasualWatch();
+    }
+
+    public void ShowSettings(string page = null)
+    {
+        if (session != null) return;
+        if (settingsForm == null || settingsForm.IsDisposed)
+        {
+            settingsForm = new SettingsForm(this, page);
+            settingsForm.FormClosed += (a, e) => settingsForm = null;
+        }
+        settingsForm.Show();
+        settingsForm.Activate();
+    }
+
+    // agents connected through hooks or Codex's notify program report here
+    public void ReadSignals()
+    {
+        var found = signals.ReadNew();
+        if (casualWatch == null) return;
+        foreach (var sig in found) casualWatch.Apply(sig);
+    }
+
+    // every few seconds: start on a trigger, energy saver, heat, update check
+    void Automate()
+    {
+        ReadSignals();   // in case a broadcast was missed
+        string fired = triggers.Check();
+        if (fired != null && Config.CasualMode && session == null && !work.Active)
+        {
+            StartCasual(1440, fired != "charger", fired == "charger");
+            Balloon(fired == "charger" ? "Charger connected: keeping the PC awake until it comes out." : "Monitor connected: keeping the PC awake while agents work.");
+        }
+
+        bool active = work.Active || session != null;
+        bool onBattery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+        if (active && onBattery && EnergySaver.Enabled) EnergySaver.Enter(); else EnergySaver.Exit();
+
+        if (active && HeatGuard.Enabled)
+        {
+            // performance counters can take a few seconds to open: never on the window thread
+            if (heat == null && !heatStarting)
+            {
+                heatStarting = true;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    var made = new HeatGuard();
+                    try { anchor.BeginInvoke((Action)(() => { heatStarting = false; if (heat == null) heat = made; else made.Dispose(); })); }
+                    catch (InvalidOperationException) { made.Dispose(); }
+                });
+            }
+            else if (heat != null)
+            {
+                string hot = heat.Sample();
+                if (hot != null) TooWarm(hot);
+                else
+                {
+                    string drain = heat.Drain();
+                    if (drain != null && PhoneAlerts.OnPower) PhoneAlerts.Send("Battery draining fast", drain, "battery");
+                }
+            }
+        }
+        else if (heat != null) { heat.Dispose(); heat = null; }
+
+        if (Updates.Due) CheckForUpdate();
+    }
+
+    // stops at the first sign of heat: the session ends, and with nobody at the PC (lid closed, cover up
+    // or Windows locked) it sleeps too. A cover stays up through sleep.
+    void TooWarm(string reason)
+    {
+        heat.Dispose();
+        heat = null;
+        bool sleep = session != null || windowsLocked || !msgWin.LidOpen;
+        if (PhoneAlerts.OnPower) PhoneAlerts.Send("LidGuard: PC running hot", reason + (sleep ? " Putting it to sleep." : " The session ended."), "fire", true);
+        if (work.Active) work.End("The PC got too warm. " + reason);
+        if (!sleep) return;
+        Balloon("The PC got too warm. Sleeping in 10 seconds.");
+        var t = new System.Windows.Forms.Timer { Interval = 10000 };
+        t.Tick += (a, e) => { t.Dispose(); try { Application.SetSuspendState(PowerState.Suspend, false, false); } catch { } };
+        t.Start();
+    }
+
+    void CheckForUpdate()
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Updates.Release found = null;
+            try { found = Updates.Newer(); } catch { }
+            if (found == null) return;
+            try
+            {
+                anchor.BeginInvoke((Action)(() =>
+                {
+                    tray.ShowBalloonTip(8000, "LidGuard " + found.Version.ToString(3) + " is out", "Click to open the release page.", ToolTipIcon.Info);
+                    updateUrl = found.Url;
+                }));
+            }
+            catch (InvalidOperationException) { }
+        });
+    }
+
+    // the chosen Bluetooth device left: put up the cover (privacy mode, and only when it can lock straight away)
+    void WalkedAway()
+    {
+        if (Config.CasualMode || session != null || work.Active || !Config.HasPassword || !File.Exists(NoticeFile)) return;
+        foreach (Form f in Application.OpenForms) if (f.Modal) return;
+        Lock();
+        if (session != null) AttemptLog.Record("Cover put up: " + Config.Get("bt.name") + " walked away");
+    }
 
     public bool ApplyHotkey(bool interactive)
     {
@@ -878,13 +1070,13 @@ class App : ApplicationContext
     }
 
     // casual mode: a session that keeps the PC awake and never locks. The quiet option ends it after 10 minutes with no agent working.
-    public void StartCasual(int minutes, bool endWhenQuiet)
+    public void StartCasual(int minutes, bool endWhenQuiet, bool pluggedInOnly = false)
     {
         if (session != null) return;
         try
         {
             if (work.Active) work.End("Replaced by a new session.");
-            work.Start(new WorkPolicy(minutes, false, 20, false, false, endWhenQuiet ? 10 : 0));
+            work.Start(new WorkPolicy(minutes, pluggedInOnly, 20, false, false, endWhenQuiet ? 10 : 0));
         }
         catch (Exception ex) { Balloon(ex.Message); }
     }
@@ -925,9 +1117,20 @@ class App : ApplicationContext
 
     void Announce(AgentWatch.Event e)
     {
+        string done = e.Worked > TimeSpan.FromSeconds(30) ? e.Name + " finished after " + Math.Max(1, (int)Math.Round(e.Worked.TotalMinutes)) + " min" : e.Name + " finished its turn";
+        if (Away && e.NeedsInput && PhoneAlerts.OnInput) PhoneAlerts.Send(e.Name + " needs you", "It is waiting for an answer or a permission (" + e.Time.ToString("HH:mm") + ").", "raising_hand", true);
+        else if (Away && !e.Started && !e.NeedsInput && PhoneAlerts.OnFinish) PhoneAlerts.Send(done, "Finished at " + e.Time.ToString("HH:mm") + ".", "white_check_mark");
+        // an agent starting can start a keep-awake session on its own (casual mode)
+        if (e.Started && Triggers.OnAgent && Config.CasualMode && session == null && !work.Active)
+        {
+            StartCasual(1440, true);
+            Balloon(e.Name + " started working: keeping the PC awake until agents finish.");
+            return;
+        }
         if (!Config.CasualMode) return;
-        if (e.Started) Balloon(e.Name + " started working");
-        else Balloon(e.Name + " finished after " + Math.Max(1, (int)Math.Round(e.Worked.TotalMinutes)) + " min");
+        if (e.NeedsInput) Balloon(e.Name + " needs your input");
+        else if (e.Started) Balloon(e.Name + " started working");
+        else Balloon(done);
     }
 
     // switches between casual and privacy. The window is rebuilt for the new mode after the control that asked has finished.
@@ -935,7 +1138,7 @@ class App : ApplicationContext
     {
         Config.Mode = mode == "casual" ? "casual" : "privacy";
         Config.Save();
-        if (Config.CasualMode) StartCasualWatch(); else StopCasualWatch();
+        ApplySettings();
         if (main == null || main.IsDisposed) return;
         bool wasVisible = main.Visible;
         main.BeginInvoke((Action)(() =>
@@ -984,7 +1187,16 @@ class App : ApplicationContext
         if (!File.Exists(NoticeFile) && !ConfirmNotice()) return;
         bool mainWasVisible = main != null && main.Visible;
         if (main != null) main.Hide();
-        session = new LockSession(() => { session = null; if (mainWasVisible) ShowMain(); });
+        if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.Close();
+        LockSession started = null;
+        started = new LockSession(() =>
+        {
+            session = null;
+            if (mainWasVisible) ShowMain();
+            if (started.FailedAttempts > 0)
+                Balloon(started.FailedAttempts + " wrong " + (started.FailedAttempts == 1 ? "attempt" : "attempts") + " while you were away, the last at " + started.LastFailure.ToString("HH:mm") + ". See Settings > Security.");
+        });
+        session = started;
         session.Start();
     }
 
@@ -1006,7 +1218,11 @@ class App : ApplicationContext
         msgWin.DestroyHandle();
         tray.Visible = false;
         tray.Dispose();
+        automation.Dispose();
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
+        if (bluetooth != null) bluetooth.Dispose();
         Power.RestoreNow();
+        EnergySaver.Exit();
         ExitThread();
     }
 }
@@ -1017,10 +1233,14 @@ class MessageWindow : NativeWindow
     readonly App app;
     bool registered;
 
+    public bool LidOpen = true;   // Windows reports the lid's state as soon as this registers
+
     public MessageWindow(App app)
     {
         this.app = app;
         CreateHandle(new CreateParams { Caption = "LidGuard.MessageWindow" });
+        var lid = Native.LidSwitchState;
+        Native.RegisterPowerSettingNotification(Handle, ref lid, 0);
     }
 
     public bool SetHotkey(uint mods, uint vk)
@@ -1039,8 +1259,13 @@ class MessageWindow : NativeWindow
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == Native.WM_HOTKEY) app.Lock();
+        // WM_POWERBROADCAST / PBT_POWERSETTINGCHANGE for the lid
+        if (m.Msg == 0x218 && (long)m.WParam == 0x8013 && m.LParam != IntPtr.Zero
+            && (Guid)Marshal.PtrToStructure(m.LParam, typeof(Guid)) == Native.LidSwitchState)
+            LidOpen = Marshal.ReadInt32(m.LParam, 20) != 0;
+        if (m.Msg == Native.WM_HOTKEY || (uint)m.Msg == Cli.LockMsg) app.Lock();
         else if ((uint)m.Msg == App.ShowMsg) app.ShowMain();
+        else if ((uint)m.Msg == AgentSignals.Message) app.ReadSignals();
         base.WndProc(ref m);
     }
 }
@@ -1059,6 +1284,51 @@ class LockSession
     public readonly DateTime Since = DateTime.Now;
 
     public LockSession(Action onUnlocked) { this.onUnlocked = onUnlocked; onForeground = OnForeground; }
+
+    // wrong passwords and keys this time, for the notice after unlocking
+    public int FailedAttempts { get; private set; }
+    public DateTime LastFailure { get; private set; }
+    UsbKey.Watcher usb;
+    int ticks;
+
+    void Failed(string what)
+    {
+        FailedAttempts++;
+        LastFailure = DateTime.Now;
+        AttemptLog.Record(what);
+        // the third wrong attempt is no typo: tell the phone
+        if (FailedAttempts == 3 && PhoneAlerts.OnSecurity)
+            PhoneAlerts.Send("Someone is trying to unlock your PC", "3 wrong attempts at the LidGuard cover, the last at " + LastFailure.ToString("HH:mm") + ".", "rotating_light", true);
+    }
+
+    // Windows Hello: Windows shows its own prompt above the cover. While it is open the cover lets
+    // keys through to that prompt (for a PIN) and does not take the focus back from it.
+    public bool Verifying { get; private set; }
+
+    public void TryHello(IntPtr owner)
+    {
+        if (Verifying || Closing || !Hello.Enabled) return;
+        Verifying = true;
+        KeyBlock.AllowCredentialUi = true;
+        var cover = main;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            bool ok = false;
+            try { ok = Hello.Verify(owner, "Unlock LidGuard"); } catch { }
+            try
+            {
+                cover.BeginInvoke((Action)(() =>
+                {
+                    KeyBlock.AllowCredentialUi = false;
+                    Verifying = false;
+                    if (Closing) return;
+                    if (ok) { AttemptLog.Record("Unlocked with Windows Hello"); Unlock(); }
+                    else cover.Keepalive();
+                }));
+            }
+            catch (InvalidOperationException) { KeyBlock.AllowCredentialUi = false; }
+        });
+    }
 
     public bool KeyAvailable { get { return pwFails >= KeyAfterFails && Config.HasKey; } }
 
@@ -1094,7 +1364,21 @@ class LockSession
         Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED);
         Power.EnterWorkModeAsync();
         SystemEvents.SessionSwitch += OnSessionSwitch;
-        timer.Tick += (a, b) => { Guard.HideTaskbars(); Guard.StartWatchdog(); foreach (var c in covers) c.Keepalive(); CheckForeground(); };
+        if (UsbKey.Configured) usb = new UsbKey.Watcher();
+        timer.Tick += (a, b) =>
+        {
+            Guard.HideTaskbars();
+            Guard.StartWatchdog();
+            foreach (var c in covers) c.Keepalive();
+            CheckForeground();
+            // a USB key plugged in since the cover went up (checked once a second)
+            if (usb != null && ++ticks % 4 == 0 && usb.KeyArrived())
+            {
+                AttemptLog.Record("Unlocked with the USB key");
+                if (PhoneAlerts.OnSecurity) PhoneAlerts.Send("PC unlocked with the USB key", "At " + DateTime.Now.ToString("HH:mm") + ".", "key");
+                Unlock();
+            }
+        };
         timer.Start();
         foreach (var c in covers) c.Keepalive();
     }
@@ -1125,6 +1409,8 @@ class LockSession
         Native.GetWindowThreadProcessId(h, out pid);
         // no foreground at all is the Ctrl+Alt+Del screen, a UAC prompt or the Windows lock itself
         if (h == IntPtr.Zero || pid == 0 || pid == Native.MyPid) { strayedSince = DateTime.MinValue; return; }
+        // the Windows Hello prompt the cover asked for
+        if (Verifying && Native.ForegroundProcess() == "CredentialUIBroker") { strayedSince = DateTime.MinValue; return; }
         foreach (var name in Overlays)
             foreach (var p in Process.GetProcessesByName(name))
                 using (p) try { p.Kill(); } catch { }
@@ -1168,6 +1454,7 @@ class LockSession
         if (wait != null) return wait;
         if (Config.Verify(pw)) { Unlock(); return null; }
         pwFails++;
+        Failed("Wrong password");
         if (pwFails < 3) return "Wrong password.";
         int secs = 15 * (pwFails - 2);
         pwBlockedUntil = DateTime.Now.AddSeconds(secs);
@@ -1182,6 +1469,7 @@ class LockSession
         if (wait != null) return wait;
         if (Config.VerifyKey(key)) { Unlock(); return null; }
         keyFails++;
+        Failed("Wrong secret key");
         int secs = 30 * keyFails;
         keyBlockedUntil = DateTime.Now.AddSeconds(secs);
         return "Wrong secret key. Try again in " + secs + "s.";

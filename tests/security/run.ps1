@@ -19,11 +19,10 @@ $bin = Join-Path $root 'bin'
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 New-Item -ItemType Directory -Force $bin | Out-Null
 
-$refs = '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll'
-$app = 'AgentWatch', 'WorkPolicy', 'SecureWorkSession', 'PowerRecovery', 'Program', 'Ui', 'CasualForm', 'LockScreen', 'VideoWallpaper' | ForEach-Object { Join-Path $root "$_.cs" }
+. (Join-Path $root 'sources.ps1')
 & $csc /nologo /target:exe "/out:$bin\SecurityProbe.exe" /r:System.Windows.Forms.dll "$PSScriptRoot\Probe.cs"
 if ($LASTEXITCODE) { throw 'Probe compilation failed' }
-& $csc /nologo /target:exe /main:SetPassword "/out:$bin\SetTestPassword.exe" $refs $app "$PSScriptRoot\SetPassword.cs" | Where-Object { $_ -notmatch 'warning CS|Location of symbol' }
+& $csc /nologo /target:exe /main:SetPassword "/out:$bin\SetTestPassword.exe" $LidGuardRefs $LidGuardSources "$PSScriptRoot\SetPassword.cs" | Where-Object { $_ -notmatch 'warning CS|Location of symbol' }
 if ($LASTEXITCODE) { throw 'Password helper compilation failed' }
 if ($CompileOnly) { Write-Output 'Security probe compiled.'; return }
 

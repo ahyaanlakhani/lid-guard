@@ -90,6 +90,8 @@ internal sealed class SecureWorkSession : IDisposable
     bool lockConfirmed;
     TimeSpan lastAgentBusy;
     internal bool Active { get; private set; }
+    // runs after a session ended because no agent was working (see FinishAction)
+    internal Action AgentsFinished;
     internal string Status
     {
         get
@@ -193,12 +195,15 @@ internal sealed class SecureWorkSession : IDisposable
         if (policy.LockWindows && !lockConfirmed && time >= TimeSpan.FromSeconds(15)) reason = "Windows locking was not confirmed.";
         try { if (platform.ActivePlan != plan) reason = "The active power plan changed."; }
         catch { reason = "Power settings could not be checked."; }
+        bool agentsDone = false;
         if (policy.AgentQuietMinutes > 0)
         {
             if (platform.AgentsWorking) lastAgentBusy = time;
-            if (reason == null) reason = policy.AgentStopReason(time - lastAgentBusy);
+            if (reason == null) { reason = policy.AgentStopReason(time - lastAgentBusy); agentsDone = reason != null; }
         }
-        if (reason != null) End(reason);
+        if (reason == null) return;
+        End(reason);
+        if (agentsDone && AgentsFinished != null) AgentsFinished();
     }
 
     internal bool RetryRecovery()
