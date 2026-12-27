@@ -75,13 +75,68 @@ Both modes use the same timer, battery rules and power recovery.
 
 ## Agent activity
 
-Work sessions can end when agents go quiet. Tick **End when no agent has been working for** (1–240 minutes, default 10). LidGuard watches three kinds of agent process:
+<p align="center">
+  <img src="docs/v1.1-overview.png" alt="The casual screen with one agent waiting for you and two working, next to the Settings pages for phone alerts, agents, automation and security">
+</p>
+
+Work sessions can end when agents go quiet. Tick **End when no agent has been working for** (1–240 minutes, default 10). LidGuard watches eight agents: Claude Code, Codex, Gemini CLI, Cursor Agent, Copilot CLI, OpenCode, Amp and Aider. It recognises:
 
 - Claude Code's CLI, when it runs from its Claude Code install folder. The Claude desktop app's own `claude.exe` is ignored.
-- `codex.exe` and `gemini.exe`.
-- A `node`, `python` or shell process started with the `@anthropic-ai/claude-code`, `@openai/codex` or Gemini CLI package.
+- `codex.exe`, `gemini.exe`, `cursor-agent.exe`, `opencode.exe`, `amp.exe`, `aider.exe` and the Copilot CLI's `copilot.exe` (the Microsoft Copilot app from the Store is ignored).
+- A `node`, `python` or shell process started with one of their npm or Python packages.
 
-An agent counts as **busy** when its process and everything it started used at least 2% of one CPU core in each of two 3-second samples in a row, so a short spike does not count. An open but idle agent doesn't count, and neither does a process that merely exists. A tool, script or dev server started by an agent counts as agent work while it uses CPU, so a long-running background process keeps the session going. Browsers and language servers started by an agent are left out, along with everything they start. Detection is a heuristic: it can't see whether an agent is waiting on you, and it reads process CPU, not model activity.
+An agent counts as **busy** when its process and everything it started used at least 2% of one CPU core in each of two 3-second samples in a row, so a short spike does not count. An open but idle agent doesn't count, and neither does a process that merely exists. A tool, script or dev server started by an agent counts as agent work while it uses CPU, so a long-running background process keeps the session going. Browsers and language servers started by an agent are left out, along with everything they start. Detection is a heuristic: it reads process CPU, not model activity. An agent started by another agent is measured as itself.
+
+### Connect Claude Code and Codex
+
+CPU use cannot show that an agent is waiting for you. Settings → **Agents** → **Connect** fixes that:
+
+- **Claude Code** gets three hooks in its `settings.json` (`Notification`, `Stop`, `UserPromptSubmit`). They run `LidGuard.exe --agent-signal claude ...`, so LidGuard knows the moment Claude asks for a permission or an answer, finishes a turn, or gets a new prompt.
+- **Codex** gets LidGuard as its `notify` program in `config.toml`, so LidGuard hears when a turn completes.
+
+Only LidGuard's own entries are added or removed, a backup of the original file is kept next to it (`.lidguard-backup`), and a Codex config that already has another `notify` program is left alone. An agent waiting for you shows **Needs you** on the casual screen and in the activity feed, and can send a phone alert.
+
+## Phone alerts
+
+Settings → **Phone alerts** sends notifications through [ntfy](https://ntfy.sh): install the ntfy app, press **New topic**, subscribe to that topic on the phone, and **Send a test**. Alerts are sent when:
+
+- an agent finishes, or needs you (connected agents);
+- someone types three wrong passwords at the cover, or unlocks it with the USB key;
+- the PC runs hot, the battery drains fast, or a session ends on its own (charger out, battery limit, power plan changed).
+
+Agent alerts are only sent while you are away: the cover is up, a session is running, Windows is locked or the lid is closed. An alert names the agent or event and the time, never a folder, file or prompt. A topic works like a password: anyone who knows it can read the alerts. You can use your own ntfy server instead of ntfy.sh. Nothing is sent until a topic is set.
+
+## Automation
+
+Settings → **Automation**:
+
+- **Start on its own** (casual mode only; privacy mode never locks by itself): when the charger is plugged in (runs until it comes out), when a monitor is connected, or when an agent starts working (both end 10 minutes after agents stop).
+- **Energy saver on battery**: while a session or the cover runs on battery, Windows' power mode is set to *Best power efficiency*, and put back afterwards. The previous mode is written to `power-mode.txt` first, so a crash cannot leave it changed.
+- **Heat protection**: most laptops don't let apps read their temperature, so LidGuard watches for the CPU slowing itself down to cool off (below 40% of its normal speed while busy, for two minutes) and uses a temperature sensor where Windows exposes one (90 °C). Then the session ends, and if nobody is at the PC (lid closed, cover up or Windows locked) it sleeps. The cover stays up through sleep.
+
+Settings → **Agents** → **When the agents finish** chooses what happens when a session ends because no agent is working: nothing, sleep, hibernate or shut down. Sleep, hibernate and shut down wait 60 seconds first, with a window to cancel.
+
+## More ways to unlock
+
+Settings → **Security**:
+
+- **USB key**: turns a USB stick into a key. The stick holds a random token; LidGuard keeps only a salted hash of it together with the stick's volume serial, so a copy on another stick does not work. It only unlocks when plugged in after the cover went up, so a stick left in the PC opens nothing.
+- **Windows Hello**: where Hello is set up, press F2 or click your picture on the cover. Windows draws its own prompt over the cover and checks your face, fingerprint or PIN; LidGuard only learns whether it passed. While that prompt is open, keys reach it and the cover does not take the focus back from it.
+- **Lock when you walk away**: pick a paired Bluetooth phone or watch, and the cover goes up once it has been disconnected for 30 seconds (privacy mode). Phones can drop the connection while asleep, so a watch or headphones you wear may work better. Windows' own Dynamic Lock does the same for the Windows lock.
+- **Unlock attempts**: wrong passwords and secret keys, unlocks by USB key or Hello, and the cover following a virtual desktop switch are listed here and in `attempts.log`, never what was typed. After you unlock, a notice says how many wrong attempts there were.
+
+The password always works as well.
+
+## Command line
+
+LidGuard.exe is a window app, so a console does not wait for it; the installer adds `lidguard.cmd` next to it, which does:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\LidGuard\lidguard.cmd" --status   # exit code 0 not locked, 1 locked, 2 not running
+& "$env:LOCALAPPDATA\Programs\LidGuard\lidguard.cmd" --lock     # put up the privacy cover
+```
+
+`--awake-while <pid>` keeps the PC awake until that process exits, and `--awake-for <minutes>` for that long (system sleep only; the lid setting is not changed). `--agent-signal <agent> <state>` is what the agent hooks call (`needs-input`, `finished` or `working`). `--help` lists everything.
 
 ## Recovery status
 
@@ -105,7 +160,7 @@ $p = Start-Process .\bin\LidGuard.exe -ArgumentList '--recover' -PassThru -Wait
 $p.ExitCode
 ```
 
-Recovery data is in `%APPDATA%\LidGuard` (or `LIDGUARD_HOME`, if set). Do not delete `restore.txt`, `guard.txt`, or `dnd.flag` while recovery is incomplete. Failed power restoration retains its journal for another attempt. A deleted power plan or denied permission may require manual intervention.
+Recovery data is in `%APPDATA%\LidGuard` (or `LIDGUARD_HOME`, if set). Do not delete `restore.txt`, `guard.txt`, `dnd.flag` or `power-mode.txt` while recovery is incomplete. Failed power restoration retains its journal for another attempt. A deleted power plan or denied permission may require manual intervention.
 
 New `restore.txt` files contain the original plan GUID followed by AC lid action, battery lid action, and AC sleep timeout in seconds. Restoration targets that original plan and does not switch away from a different plan you selected.
 
@@ -117,7 +172,7 @@ Older three-value journals have no plan GUID. Automatic recovery preserves these
 .\tests\run.ps1
 ```
 
-The tests use simulated power and Windows session operations; they never change machine power settings or lock Windows. They cover plan switching, original values, failed writes, corrupt journals, legacy recovery files, timer boundaries, charger changes, battery cutoffs, missing telemetry, Windows sign-in, lock confirmation, lock/monitor startup failures, session cleanup, recovery retries, and display-off requests after lock confirmation. GitHub Actions builds and runs these tests on Windows.
+The tests use simulated power and Windows session operations; they never change machine power settings or lock Windows. They cover plan switching, original values, failed writes, corrupt journals, legacy recovery files, timer boundaries, charger changes, battery cutoffs, missing telemetry, Windows sign-in, lock confirmation, lock/monitor startup failures, session cleanup, recovery retries, and display-off requests after lock confirmation. Feature checks cover agent detection, agent signals, the Claude Code and Codex connectors (on copies in temporary folders), stored settings, update version parsing, finish de-duplication and virtual desktop lookup. GitHub Actions builds and runs these tests on Windows.
 
 ### Security probe
 
@@ -125,15 +180,15 @@ The tests use simulated power and Windows session operations; they never change 
 .\tests\security\run.ps1
 ```
 
-This locks an isolated test copy of LidGuard, with its own data folder and a throwaway password. It then tries the known ways past the cover:
-- Windows shortcuts, Game Bar, Alt+Tab, Start, Task Manager and screenshot keys
+This locks an isolated test copy of LidGuard, with its own data folder and a throwaway password that is also written on the test copy's cover. It then tries the known ways past the cover:
+- Windows shortcuts, Game Bar, Alt+Tab, Start, Task Manager, screenshot keys and virtual desktop switches
 - accessibility shortcuts and media keys
 - an app taking the focus
 - ending the watchdog
 - a second launch
 - guessing the password
 
-Every check that passes is a way in that stays closed. It needs an interactive desktop and no other LidGuard running. Add `-IncludeWindowsLock` to also check that Task Manager hands over to the Windows lock; you sign back in to let it finish. CI compiles the probe but cannot run it.
+Every check that passes is a way in that stays closed. If Windows locks during the run, the probe waits for you to sign back in and then finishes; it always unlocks the test copy and closes any virtual desktop it created before it ends. It needs an interactive desktop and no other LidGuard running. Add `-IncludeWindowsLock` to also check that Task Manager hands over to the Windows lock; you sign back in to let it finish. CI compiles the probe but cannot run it.
 
 ### Agents
 
@@ -147,7 +202,7 @@ Before a release, manually verify on a test machine: lid close/open on AC and ba
 
 ## Data and limitations
 
-Passwords and recovery keys are stored as salted PBKDF2 hashes locally. Weather and city search use Open-Meteo. Custom wallpaper videos remain local. The app temporarily changes accessibility shortcut behavior and hides taskbars during the cover; recovery restores saved state.
+Passwords, recovery keys and the USB key token are stored as salted PBKDF2 hashes locally. Weather and city search use Open-Meteo. Phone alerts go to the ntfy server you choose, only once a topic is set. The update check (off by default) reads GitHub's public release list once a day. Connecting an agent edits that agent's own settings file, with a backup. Custom wallpaper videos remain local. The app temporarily changes accessibility shortcut behavior and hides taskbars during the cover; recovery restores saved state.
 
 Hardware, firmware, Windows policy, and power-plan changes can affect closed-lid behavior. Keep ventilation clear while the machine runs. Windows secure locking uses normal Windows power behavior.
 

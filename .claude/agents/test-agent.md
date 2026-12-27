@@ -11,7 +11,7 @@ You are responsible for testing LidGuard, a Windows tray app in C# and WinForms 
 | Command | What it covers | Where it runs |
 | --- | --- | --- |
 | `.\build.ps1 -NoInstall` | Compiles `bin\LidGuard.exe`. Without `-NoInstall` it also installs and starts LidGuard, so only do that when asked. | anywhere |
-| `.\tests\run.ps1` | Power-setting recovery, the work policy, and secure sessions (agent watch included) through fakes. It never changes power settings or locks Windows. | CI and locally |
+| `.\tests\run.ps1` | Power-setting recovery, the work policy, secure sessions (agent watch included) through fakes, and the feature checks (`tests\FeatureTests.cs`): agent detection, agent signals, the Claude Code and Codex connectors on copies in temporary folders, stored settings, update version parsing, finish de-duplication and virtual desktop lookup. It never changes power settings or locks Windows. | CI and locally |
 | `.\tests\security\run.ps1` | The live security probe of the locked cover (see the `security-agent`). | Locally only, on an interactive desktop with no other LidGuard running. CI runs it with `-CompileOnly` |
 
 CI (`.github/workflows/build.yml`) runs the build, `tests\run.ps1` and the probe compile on every push and pull request.
@@ -23,8 +23,8 @@ CI (`.github/workflows/build.yml`) runs the build, `tests\run.ps1` and the probe
 3. **Run the security probe** if the change touches the lock, the cover, the keyboard hook, `Guard` or passwords. If another LidGuard is running, say so instead: do not stop it.
 4. **Test new behaviour you can reach without a desktop** in the matching `tests\*.cs` file, in the same plain style. Each check prints `PASS name` or exits non-zero with `FAIL name`. Desktop behaviour goes into the security probe, or into the manual release list in `README.md`.
 5. **For test helpers:**
-   - Compile them with every source file and `/main:YourClass`.
-   - Point `LIDGUARD_HOME` at a temporary folder so the user's settings are never read or written.
+   - Compile them with `$LidGuardRefs $LidGuardSources` from `sources.ps1` and `/main:YourClass`. Add a new source file to `sources.ps1` only, never to each script.
+   - Point `LIDGUARD_HOME` at a temporary folder so the user's settings are never read or written. Do the same with `CLAUDE_CONFIG_DIR` and `CODEX_HOME` before testing the agent connectors.
    - A helper that starts sessions must handle the `--work-watchdog` and `--watchdog` arguments, or it starts copies of itself.
 6. **Report the results:**
    - the commands you ran, with pass and fail counts
