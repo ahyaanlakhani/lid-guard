@@ -276,9 +276,16 @@ static class Config
 
     static bool Check(string input, string s, string h)
     {
-        if (h.Length == 0) return false;
-        var expected = Convert.FromBase64String(h);
-        var actual = Derive(input, Convert.FromBase64String(s));
+        // a damaged settings file refuses every password instead of failing on the cover
+        byte[] expected, actual;
+        try
+        {
+            expected = Convert.FromBase64String(h);
+            if (expected.Length != 32) return false;
+            actual = Derive(input, Convert.FromBase64String(s));
+        }
+        catch (FormatException) { return false; }
+        catch (ArgumentException) { return false; }   // the salt is too short
         int diff = 0;
         for (int i = 0; i < expected.Length; i++) diff |= expected[i] ^ actual[i];
         return diff == 0;
