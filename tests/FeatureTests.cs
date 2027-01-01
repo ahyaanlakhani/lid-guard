@@ -29,6 +29,7 @@ static class FeatureTests
             Versions();
             FinishDedupe();
             Desktops();
+            PasswordChecks();
         }
         finally { try { Directory.Delete(root, true); } catch { } }
         Console.WriteLine(failures == 0 ? "Feature checks passed." : failures + " feature check(s) failed.");
@@ -140,6 +141,39 @@ static class FeatureTests
         }
         if (ids.Count > 0) Check("the showing virtual desktop is one Windows lists", ids.Contains(VirtualDesktops.Current));
         else Console.WriteLine("SKIP the showing virtual desktop (this PC has no virtual desktop list)");
+    }
+
+    static void PasswordChecks()
+    {
+        Config.SetPassword("right one");
+        Check("the right password opens", Config.Verify("right one"));
+        Check("a wrong or empty password does not", !Config.Verify("right One") && !Config.Verify(""));
+        string sealedKey = Config.Seal("stick");
+        Check("a sealed secret matches only itself", Config.Matches("stick", sealedKey) && !Config.Matches("other", sealedKey));
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var salt = typeof(Config).GetField("salt", flags);
+        var hash = typeof(Config).GetField("hash", flags);
+        object goodSalt = salt.GetValue(null), goodHash = hash.GetValue(null);
+        bool refused = true;
+        foreach (var bad in new[] { "", "not base64!", "AAAA" })
+            try
+            {
+                hash.SetValue(null, bad);
+                if (Config.Verify("right one") || Config.Verify("")) refused = false;
+                hash.SetValue(null, goodHash);
+                salt.SetValue(null, bad);
+                if (Config.Verify("right one") || Config.Verify("")) refused = false;
+                salt.SetValue(null, goodSalt);
+            }
+            catch (Exception) { refused = false; }
+        hash.SetValue(null, goodHash); salt.SetValue(null, goodSalt);
+        Check("damaged password settings refuse everything without an error", refused);
+        var wait = new Lockout();
+        Check("nobody waits before a wrong password", wait.Message == null);
+        wait.Block(0.3);
+        Check("a wait says how long is left", wait.Message == "Too many attempts. Wait 1s.");
+        System.Threading.Thread.Sleep(400);
+        Check("and ends by itself", wait.Message == null);
     }
 
     static void FinishDedupe()
