@@ -1277,6 +1277,20 @@ class MessageWindow : NativeWindow
     }
 }
 
+// ---------- the wait after wrong passwords ----------
+// Counted by a timer, not by the clock on the wall: setting the PC's time forward does not end the wait,
+// and setting it back does not stretch it.
+class Lockout
+{
+    readonly Stopwatch since = new Stopwatch();
+    double seconds;
+
+    public void Block(double secs) { seconds = secs; since.Restart(); }
+    public double Left { get { return since.IsRunning ? Math.Max(0, seconds - since.Elapsed.TotalSeconds) : 0; } }
+    // what to tell the person waiting, or null when they may try again
+    public string Message { get { double left = Left; return left <= 0 ? null : "Too many attempts. Wait " + (int)Math.Ceiling(left) + "s."; } }
+}
+
 // ---------- the lock itself ----------
 class LockSession
 {
@@ -1285,7 +1299,7 @@ class LockSession
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 250 };
     readonly Action onUnlocked;
     int pwFails, keyFails;
-    DateTime pwBlockedUntil = DateTime.MinValue, keyBlockedUntil = DateTime.MinValue;
+    readonly Lockout pwLockout = new Lockout(), keyLockout = new Lockout();
     public bool Closing;
 
     public readonly DateTime Since = DateTime.Now;
@@ -1465,14 +1479,14 @@ class LockSession
     // each returns an error message, or null when unlocked
     public string TryUnlock(string pw)
     {
-        string wait = Wait(pwBlockedUntil);
+        string wait = pwLockout.Message;
         if (wait != null) return wait;
         if (Config.Verify(pw)) { Unlock(); return null; }
         pwFails++;
         Failed("Wrong password");
         if (pwFails < 3) return "Wrong password.";
         int secs = 15 * (pwFails - 2);
-        pwBlockedUntil = DateTime.Now.AddSeconds(secs);
+        pwLockout.Block(secs);
         return "Wrong password. Try again in " + secs + "s.";
     }
 
@@ -1480,20 +1494,14 @@ class LockSession
     public string TryKey(string key)
     {
         if (!KeyAvailable) return "Secret key is not available yet.";
-        string wait = Wait(keyBlockedUntil);
+        string wait = keyLockout.Message;
         if (wait != null) return wait;
         if (Config.VerifyKey(key)) { Unlock(); return null; }
         keyFails++;
         Failed("Wrong secret key");
         int secs = 30 * keyFails;
-        keyBlockedUntil = DateTime.Now.AddSeconds(secs);
+        keyLockout.Block(secs);
         return "Wrong secret key. Try again in " + secs + "s.";
-    }
-
-    static string Wait(DateTime until)
-    {
-        if (DateTime.Now >= until) return null;
-        return "Too many attempts. Wait " + (int)Math.Ceiling((until - DateTime.Now).TotalSeconds) + "s.";
     }
 
     void Unlock()
